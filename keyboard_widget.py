@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 Interactive 68-key (65% compact) 3D floating visual keyboard widget
 for the white Xtrike Me GK-995W.

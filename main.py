@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """Entry point for GK-995W Studio."""
 
 from __future__ import annotations

@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 Windows foreground-app, idle-time, auto-start registry, and CPU temperature/load
 helpers for GK-995W Studio.

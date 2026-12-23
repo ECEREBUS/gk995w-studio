@@ -77,3 +77,6 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ## Local Data Location
 All settings, profiles, and logs are stored in `%APPDATA%\GK995WStudio\` (`profiles.json`, `settings.json`, `app.log`).
+
+## Author
+Created and maintained by **Daniyal Tariq** (2026).

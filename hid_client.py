@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 Thread-safe hidapi client for Xtrike Me GK-995W supporting:
 - Wired USB-C (VID 0x5566, PID 0x000A, Interface 2, Usage Page 0xFF00, 64-byte I/O)

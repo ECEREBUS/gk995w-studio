@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 Color Wheel + Quick Swatches + HSL Gradient Studio widget
 for GK-995W Studio (supports Dark & Light themes).

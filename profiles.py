@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 Local JSON profile and settings storage + resource/log path helpers
 for GK-995W Studio.

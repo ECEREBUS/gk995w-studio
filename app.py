@@ -1,3 +1,10 @@
+# -----------------------------------------------------------------------------
+# Project : GK-995W Studio
+# Author  : Daniyal Tariq
+# Year    : 2026
+# Desc    : Control software for the Xtrike Me GK-995W (Wired / 2.4GHz / BT)
+# -----------------------------------------------------------------------------
+
 """
 GK-995W Studio — Matte-dark esports peripheral suite
 for the Xtrike Me GK-995W (0x5566:0x000A, Interface 2 / 0xFF00 / 64B).
