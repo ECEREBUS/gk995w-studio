@@ -165,6 +165,11 @@ class AppSettings:
     idle_dim_enabled: bool = False
     idle_minutes: int = 5
     idle_brightness: int = 0
+    autostart_enabled: bool = False
+    default_profile: str = ""
+    hotkey_cycle_profile: str = "Ctrl+Alt+L"
+    hotkey_toggle_gamemode: str = "Ctrl+Alt+G"
+    theme: str = "dark"
 
 
 class SettingsStore:
@@ -187,6 +192,11 @@ class SettingsStore:
                 idle_dim_enabled=bool(raw.get("idle_dim_enabled", False)),
                 idle_minutes=max(1, min(120, int(raw.get("idle_minutes", 5)))),
                 idle_brightness=max(0, min(255, int(raw.get("idle_brightness", 0)))),
+                autostart_enabled=bool(raw.get("autostart_enabled", False)),
+                default_profile=str(raw.get("default_profile", "")),
+                hotkey_cycle_profile=str(raw.get("hotkey_cycle_profile", "Ctrl+Alt+L")),
+                hotkey_toggle_gamemode=str(raw.get("hotkey_toggle_gamemode", "Ctrl+Alt+G")),
+                theme="light" if str(raw.get("theme", "dark")).lower() == "light" else "dark",
             )
         except (OSError, ValueError, TypeError):
             return AppSettings()
@@ -196,3 +206,69 @@ class SettingsStore:
         tmp_path = self.path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
         tmp_path.replace(self.path)
+
+
+def export_backup(
+    dest_path: Path, profile_store: ProfileStore, settings: AppSettings
+) -> None:
+    """Export all profiles and global settings to a single JSON backup file."""
+    payload = {
+        "version": "1.0.0",
+        "profiles": [asdict(p) for p in profile_store.load_all()],
+        "settings": asdict(settings),
+    }
+    dest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def import_backup(
+    src_path: Path, profile_store: ProfileStore, settings_store: SettingsStore
+) -> tuple[list[LightingProfile], AppSettings]:
+    """Import profiles and settings from a JSON backup file."""
+    raw = json.loads(src_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid backup JSON format.")
+
+    raw_profiles = raw.get("profiles")
+    if isinstance(raw_profiles, list):
+        loaded_profs: list[LightingProfile] = []
+        for item in raw_profiles:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            loaded_profs.append(
+                LightingProfile(
+                    name=str(item["name"]).strip(),
+                    mode_id=int(item.get("mode_id", 0x06)),
+                    r=int(item.get("r", 255)),
+                    g=int(item.get("g", 26)),
+                    b=int(item.get("b", 45)),
+                    brightness=int(item.get("brightness", 255)),
+                    speed=max(1, min(5, int(item.get("speed", 1)))),
+                    auto_color=bool(item.get("auto_color", False)),
+                    remaps_base=dict(item.get("remaps_base") or {}),
+                    remaps_layer2=dict(item.get("remaps_layer2") or {}),
+                    layer_trigger_key=str(item.get("layer_trigger_key", "CapsLock")),
+                    layer_trigger_mode=str(item.get("layer_trigger_mode", "hold")),
+                    macros=list(item.get("macros") or []),
+                    game_mode=bool(item.get("game_mode", False)),
+                )
+            )
+        profile_store._write_all(loaded_profs)
+
+    raw_settings = raw.get("settings")
+    if isinstance(raw_settings, dict):
+        settings = AppSettings(
+            auto_sync_hw=bool(raw_settings.get("auto_sync_hw", True)),
+            invert_speed=bool(raw_settings.get("invert_speed", False)),
+            app_rules=list(raw_settings.get("app_rules") or []),
+            idle_dim_enabled=bool(raw_settings.get("idle_dim_enabled", False)),
+            idle_minutes=max(1, min(120, int(raw_settings.get("idle_minutes", 5)))),
+            idle_brightness=max(0, min(255, int(raw_settings.get("idle_brightness", 0)))),
+            autostart_enabled=bool(raw_settings.get("autostart_enabled", False)),
+            default_profile=str(raw_settings.get("default_profile", "")),
+            hotkey_cycle_profile=str(raw_settings.get("hotkey_cycle_profile", "Ctrl+Alt+L")),
+            hotkey_toggle_gamemode=str(raw_settings.get("hotkey_toggle_gamemode", "Ctrl+Alt+G")),
+            theme="light" if str(raw_settings.get("theme", "dark")).lower() == "light" else "dark",
+        )
+        settings_store.save(settings)
+
+    return profile_store.load_all(), settings_store.load()

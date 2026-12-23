@@ -1,6 +1,6 @@
 """
-Windows foreground-app & idle-time monitor for Per-App Auto-Profiles
-and Idle Sleep Dimmer in GK-995W Studio.
+Windows foreground-app, idle-time, auto-start registry, and CPU temperature/load
+helpers for GK-995W Studio.
 """
 
 from __future__ import annotations
@@ -8,12 +8,21 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
+import subprocess
+import sys
+import winreg
+
+import psutil
 
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE_NAME = "GK995WStudio"
 
 
 class LASTINPUTINFO(ctypes.Structure):
@@ -78,3 +87,64 @@ def get_idle_seconds() -> float:
     now_ms = kernel32.GetTickCount()
     elapsed_ms = (now_ms - lii.dwTime) & 0xFFFFFFFF
     return elapsed_ms / 1000.0
+
+
+def is_autostart_enabled() -> bool:
+    """Check if HKCU Run entry for GK995WStudio exists."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+            return bool(val)
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """Add or remove the HKCU Run registry entry for minimized startup."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}" --minimized'
+                else:
+                    main_py = Path(__file__).resolve().parent / "main.py"
+                    cmd = f'"{sys.executable}" "{main_py}" --minimized'
+                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+                return True, "Auto-start enabled (minimized to tray)."
+            try:
+                winreg.DeleteValue(key, RUN_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "Auto-start disabled."
+    except OSError as exc:
+        return False, f"Failed to update Windows auto-start: {exc}"
+
+
+def read_cpu_temp_or_load() -> tuple[float, str]:
+    """Read CPU temperature (°C) via WMI if available, else fall back to CPU load."""
+    ps_cmd = (
+        "$t = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature "
+        "-ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CurrentTemperature; "
+        "if ($t) { [math]::Round(($t / 10.0) - 273.15, 1) }"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out = (proc.stdout or "").strip()
+        if out:
+            temp_c = float(out.splitlines()[0].strip())
+            if 10.0 <= temp_c <= 115.0:
+                return temp_c, f"{temp_c:.0f}°C"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+    load = float(psutil.cpu_percent(interval=0.2))
+    pseudo_temp = 35.0 + (load * 0.55)
+    return pseudo_temp, f"{load:.0f}% CPU"

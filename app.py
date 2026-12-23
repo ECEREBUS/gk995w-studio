@@ -5,17 +5,21 @@ for the Xtrike Me GK-995W (0x5566:0x000A, Interface 2 / 0xFF00 / 64B).
 
 from __future__ import annotations
 
+import ctypes
 import logging
 from pathlib import Path
 import threading
 import time
+from tkinter import filedialog
 from typing import Any
+import webbrowser
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageGrab, ImageTk
 import pystray
 
 from battery_monitor import BatteryStatus, get_battery_status
-from extras_engine import get_foreground_app, get_idle_seconds
+from color_studio_widget import ColorWheelHSLPanel
+from extras_engine import get_foreground_app, get_idle_seconds, is_autostart_enabled, set_autostart
 from hid_client import ConnectionInfo, GK995WClient
 from input_engine import ALL_KEY_NAMES, MEDIA_KEY_NAMES, InputEngine, parse_combo
 from keyboard_widget import GK995WKeyboardCanvas
@@ -24,7 +28,9 @@ from profiles import (
     LightingProfile,
     ProfileStore,
     SettingsStore,
+    export_backup,
     get_log_path,
+    import_backup,
     resource_path,
 )
 from protocol import (
@@ -38,27 +44,41 @@ from protocol import (
 from reactive_engine import ReactiveEngine
 
 
-# ASUS ROG Armoury Crate palette
-BG_APP = "#0A0A0A"
-BG_SURFACE = "#0F0F12"
-BG_CARD = "#141418"
-BG_INPUT = "#0C0C0F"
-DIVIDER = "#26262E"
-BORDER = "#2A2A35"
-HOVER_ROW = "#1B1B22"
+# Dual-Theme Palette: (Light Frosted Porcelain, Dark Frosted Obsidian ROG)
+BG_APP = ("#F2F4F8", "#0B0D14")
+BG_SURFACE = ("#EAECEF", "#11131B")
+BG_CARD = ("#FFFFFF", "#161923")
+BG_CARD_HOVER = ("#F8FAFC", "#1B1F2C")
+BG_INPUT = ("#F1F5F9", "#10131C")
+DIVIDER = ("#DCE1EB", "#222738")
+BORDER = ("#DCE1EB", "#2D3346")
+BORDER_HOVER = ("#B8C4D8", "#434C68")
+HOVER_ROW = ("#E2E8F0", "#1D2230")
 
-CYAN = "#FF1A2D"         # Primary ROG Crimson Red
-CYAN_HOVER = "#FF4D5E"   # Hover / Glow Red
-VIOLET = "#FF1A2D"       # Unified ROG Crimson accent
-VIOLET_HOVER = "#FF4D5E"
-SKY_BLUE = "#E5E7EB"     # Crisp Silver/White secondary
-SUCCESS_GREEN = "#10B981"
-ERROR_RED = "#FF1A2D"
-AMBER_WARN = "#F59E0B"
+CYAN = ("#E11D48", "#FF1A2D")          # Primary ROG Crimson Red
+CYAN_HOVER = ("#BE123C", "#FF4D5E")    # Hover / Glow Red
+VIOLET = ("#E11D48", "#FF1A2D")        # Unified ROG Crimson accent
+VIOLET_HOVER = ("#BE123C", "#FF4D5E")
+SKY_BLUE = ("#2563EB", "#E5E7EB")      # Crisp Blue (Light) / Silver (Dark)
+BLUE_CHANNEL = ("#2563EB", "#38BDF8")  # Blue slider color
+SUCCESS_GREEN = ("#059669", "#10B981")
+ERROR_RED = ("#DC2626", "#FF1A2D")
+AMBER_WARN = ("#D97706", "#F59E0B")
 
-TEXT_PRIMARY = "#E5E7EB"
-TEXT_MUTED = "#9CA3AF"
-TEXT_DIM = "#6B7280"
+TEXT_PRIMARY = ("#111827", "#F1F5F9")
+TEXT_MUTED = ("#4B5563", "#94A3B8")
+TEXT_DIM = ("#6B7280", "#64748B")
+
+SWITCH_KNOB = ("#FFFFFF", "#F1F5F9")
+DANGER_BG = ("#FEE2E2", "#2A161D")
+DISABLED_BTN_BG = ("#F3E5E8", "#2A1217")
+DISABLED_BTN_BORDER = ("#F1B5BF", "#5C1D26")
+DISABLED_BTN_TEXT = ("#7F1D1D", "#D1D5DB")
+APPLY_SHADOW_BG = ("#9F1239", "#6E0913")
+PROFILE_HOVER = ("#E2E8F0", "#232736")
+
+APP_VERSION = "v1.0.0"
+GITHUB_RELEASES_URL = "https://github.com/DaniyalTariq/gk995w-studio/releases"
 
 PRESETS: list[tuple[str, str, tuple[int, int, int]]] = [
     ("ROG Crimson", "#FF1A2D", (255, 26, 45)),
@@ -105,6 +125,7 @@ class GK995WStudioApp(ctk.CTk):
         auto_refresh: bool = True,
         enable_tray: bool = True,
         enable_hooks: bool = True,
+        start_minimized: bool = False,
         profile_store: ProfileStore | None = None,
         settings_store: SettingsStore | None = None,
     ) -> None:
@@ -113,11 +134,22 @@ class GK995WStudioApp(ctk.CTk):
         self.logger = setup_logger()
         self.logger.info("Starting GK-995W Studio...")
 
-        ctk.set_appearance_mode("dark")
+        self.client = GK995WClient()
+        self.profile_store = profile_store or ProfileStore()
+        self.settings_store = settings_store or SettingsStore()
+        self.profiles: list[LightingProfile] = self.profile_store.load_all()
+        self.settings: AppSettings = self.settings_store.load()
+        self.active_profile_name: str | None = None
+
+        self.theme_mode: str = self.settings.theme
+        self.light_mode_var = ctk.BooleanVar(value=(self.theme_mode == "light"))
+
+        ctk.set_appearance_mode(self.theme_mode)
         self.title("GK-995W Studio")
-        self.geometry("1180x780")
-        self.minsize(1060, 700)
+        self.geometry("1200x800")
+        self.minsize(1080, 720)
         self.configure(fg_color=BG_APP)
+        self._apply_windows_glass_effect(self.theme_mode)
 
         self._icon_path: Path = resource_path("assets/app_icon.ico")
         if self._icon_path.exists():
@@ -126,16 +158,10 @@ class GK995WStudioApp(ctk.CTk):
             except Exception as exc:
                 self.logger.warning("Could not set window icon: %s", exc)
 
-        self.client = GK995WClient()
-        self.profile_store = profile_store or ProfileStore()
-        self.settings_store = settings_store or SettingsStore()
-        self.profiles: list[LightingProfile] = self.profile_store.load_all()
-        self.settings: AppSettings = self.settings_store.load()
-        self.active_profile_name: str | None = None
-
         self.input_engine = InputEngine()
         self.reactive_engine = ReactiveEngine(self.client)
         self.reactive_engine.on_sample = self._on_reactive_sample_thread
+        self.reactive_engine.on_cpu_reading = self._on_cpu_reading_thread
         self.reactive_engine.on_error = self._on_reactive_error_thread
 
         self._syncing_ui = False
@@ -169,6 +195,9 @@ class GK995WStudioApp(ctk.CTk):
         self.idle_dim_var = ctk.BooleanVar(value=self.settings.idle_dim_enabled)
         self.idle_min_var = ctk.StringVar(value=str(self.settings.idle_minutes))
         self.idle_bright_var = ctk.IntVar(value=self.settings.idle_brightness)
+        self.autostart_var = ctk.BooleanVar(value=bool(self.settings.autostart_enabled and is_autostart_enabled()))
+        self._toast_win: ctk.CTkToplevel | None = None
+        self._toast_job: str | None = None
 
         self.remaps_base: dict[str, dict[str, str]] = {}
         self.remaps_layer2: dict[str, dict[str, str]] = {}
@@ -188,6 +217,9 @@ class GK995WStudioApp(ctk.CTk):
         self._page_titles: dict[str, str] = {k: title for k, _, _, title in NAV_ITEMS}
         self._tabs: dict[str, ctk.CTkFrame] = {}
         self._active_tab = "rgb"
+        self._tab_anim_job: str | None = None
+        self._nav_anim_job: str | None = None
+        self._tab_order: list[str] = [k for k, _, _, _ in NAV_ITEMS]
 
         self._build_shell()
         self._build_rgb_tab()
@@ -197,7 +229,8 @@ class GK995WStudioApp(ctk.CTk):
         self._build_extras_tab()
         self._build_settings_tab()
 
-        self.select_tab("rgb")
+        self._sync_theme_backgrounds(self.theme_mode)
+        self.select_tab("rgb", animate=False)
         self._update_color_preview()
         self._update_speed_note()
         self._render_remap_list()
@@ -209,6 +242,7 @@ class GK995WStudioApp(ctk.CTk):
         if enable_hooks:
             self.input_engine.start()
             self._push_input_config()
+            self._register_global_hotkeys()
 
         if enable_tray:
             self._start_tray()
@@ -216,36 +250,75 @@ class GK995WStudioApp(ctk.CTk):
         else:
             self.protocol("WM_DELETE_WINDOW", self.quit_app)
 
+        if start_minimized and enable_tray:
+            self.after(50, self.withdraw)
+
         if auto_refresh:
             self.after(150, self.refresh_status_async)
             self._poll_job = self.after(1500, self._poll_hardware_async)
             self._extras_job = self.after(2000, self._poll_extras)
             self._batt_job = self.after(45000, self._poll_battery_async)
 
+    def _apply_windows_glass_effect(self, mode: str | None = None) -> None:
+        """Enable Windows 11 DWM rounded corners & Acrylic/Mica backdrop if supported."""
+        try:
+            self.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            if not hwnd:
+                hwnd = self.winfo_id()
+            dwmapi = ctypes.windll.dwmapi
+            is_dark = (mode or self.theme_mode) != "light"
+            # Titlebar theme (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+            dark = ctypes.c_int(1 if is_dark else 0)
+            dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            # Rounded window corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33 -> 2)
+            corner = ctypes.c_int(2)
+            dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+            # Acrylic (3) / Mica (2) backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38)
+            for backdrop_val in (3, 2):
+                backdrop = ctypes.c_int(backdrop_val)
+                res = dwmapi.DwmSetWindowAttribute(
+                    hwnd, 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop)
+                )
+                if res == 0:
+                    break
+        except Exception:
+            pass
+
+    def _bind_card_hover(self, card: ctk.CTkFrame, base_border: Any = BORDER, tint: bool = True) -> None:
+        """Subtly brighten frosted card rim (and optionally tint) on hover."""
+        if tint:
+            card.bind("<Enter>", lambda _e: card.configure(border_color=BORDER_HOVER, fg_color=BG_CARD_HOVER))
+            card.bind("<Leave>", lambda _e: card.configure(border_color=base_border, fg_color=BG_CARD))
+        else:
+            card.bind("<Enter>", lambda _e: card.configure(border_color=BORDER_HOVER))
+            card.bind("<Leave>", lambda _e: card.configure(border_color=base_border))
+
     # =========================================================================
-    # Shell: Fixed 210px Sidebar + 48px Topbar + Hero Stage + Dock
+    # Shell: Floating Frosted Sidebar + Topbar + Hero 3D Stage + Dock
     # =========================================================================
     def _build_shell(self) -> None:
-        self.grid_columnconfigure(0, weight=0)  # Sidebar 210px
-        self.grid_columnconfigure(1, weight=0)  # 1px vertical divider
-        self.grid_columnconfigure(2, weight=1)  # Main workspace
+        self.grid_columnconfigure(0, weight=0)  # Floating sidebar 224px
+        self.grid_columnconfigure(1, weight=1)  # Main workspace
         self.grid_rowconfigure(0, weight=1)
 
-        # --- Left Fixed Sidebar (210px) ---
-        sidebar = ctk.CTkFrame(self, width=210, fg_color=BG_SURFACE, corner_radius=0)
-        sidebar.grid(row=0, column=0, sticky="nsew")
+        # --- Left Floating Frosted Sidebar (224px) ---
+        sidebar = ctk.CTkFrame(
+            self,
+            width=224,
+            fg_color=BG_SURFACE,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=18,
+        )
+        sidebar.grid(row=0, column=0, padx=(12, 6), pady=12, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
         sidebar.grid_rowconfigure(3, weight=1)
 
-        # 1px vertical divider
-        ctk.CTkFrame(self, width=1, fg_color=DIVIDER, corner_radius=0).grid(
-            row=0, column=1, sticky="ns"
-        )
-
         # Logo block
         logo_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-        logo_box.grid(row=0, column=0, padx=16, pady=(16, 12), sticky="ew")
+        logo_box.grid(row=0, column=0, padx=18, pady=(16, 12), sticky="ew")
 
         logo_row = ctk.CTkFrame(logo_box, fg_color="transparent")
         logo_row.pack(anchor="w")
@@ -270,43 +343,52 @@ class GK995WStudioApp(ctk.CTk):
         ).pack(anchor="w", pady=(1, 0))
 
         ctk.CTkFrame(sidebar, height=1, fg_color=DIVIDER, corner_radius=0).grid(
-            row=1, column=0, sticky="ew"
+            row=1, column=0, padx=14, sticky="ew"
         )
 
-        # Navigation items
+        # Navigation items (rounded pill rows)
         nav_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-        nav_box.grid(row=2, column=0, padx=8, pady=12, sticky="ew")
+        nav_box.grid(row=2, column=0, padx=10, pady=12, sticky="ew")
         nav_box.grid_columnconfigure(0, weight=1)
 
         for idx, (key, icon, label, _title) in enumerate(NAV_ITEMS):
             row_frame = ctk.CTkFrame(
-                nav_box, height=40, fg_color="transparent", corner_radius=6
+                nav_box,
+                height=40,
+                fg_color=BG_SURFACE,
+                border_color=BG_SURFACE,
+                border_width=1,
+                corner_radius=12,
             )
-            row_frame.grid(row=idx, column=0, pady=2, sticky="ew")
+            row_frame.grid(row=idx, column=0, pady=3, sticky="ew")
             row_frame.grid_propagate(False)
             row_frame.grid_columnconfigure(1, weight=1)
 
             bar = ctk.CTkFrame(
-                row_frame, width=3, height=24, fg_color="transparent", corner_radius=0
+                row_frame, width=6, height=14, fg_color="transparent", corner_radius=3
             )
-            bar.grid(row=0, column=0, padx=(2, 4), pady=8, sticky="ns")
+            bar.grid(row=0, column=0, padx=(8, 2), pady=13)
 
             btn = ctk.CTkButton(
                 row_frame,
                 text=f"{icon}   {label}",
                 anchor="w",
-                height=38,
-                corner_radius=6,
+                height=36,
+                corner_radius=10,
                 fg_color="transparent",
                 hover_color=HOVER_ROW,
                 text_color=TEXT_MUTED,
                 font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                 command=lambda k=key: self.select_tab(k),
             )
-            btn.grid(row=0, column=1, sticky="nsew")
+            btn.grid(row=0, column=1, padx=(0, 4), sticky="nsew")
+            row_frame.bind("<Enter>", lambda _e, k=key: self._on_nav_hover(k, True))
+            row_frame.bind("<Leave>", lambda _e, k=key: self._on_nav_hover(k, False))
+            btn.bind("<Enter>", lambda _e, k=key: self._on_nav_hover(k, True))
+            btn.bind("<Leave>", lambda _e, k=key: self._on_nav_hover(k, False))
             self._nav_rows[key] = (row_frame, bar, btn)
 
-        # Bottom of sidebar: Connection Status Card + Safety Controls
+        # Bottom of sidebar: Frosted Connection + Battery Card + Safety Controls
         sb_bottom = ctk.CTkFrame(sidebar, fg_color="transparent")
         sb_bottom.grid(row=4, column=0, padx=12, pady=(4, 14), sticky="ew")
         sb_bottom.grid_columnconfigure(0, weight=1)
@@ -316,10 +398,11 @@ class GK995WStudioApp(ctk.CTk):
             fg_color=BG_CARD,
             border_color=BORDER,
             border_width=1,
-            corner_radius=6,
+            corner_radius=16,
         )
         self.conn_card.grid(row=0, column=0, pady=(0, 10), sticky="ew")
         self.conn_card.grid_columnconfigure(1, weight=1)
+        self._bind_card_hover(self.conn_card)
 
         self.conn_dot = ctk.CTkLabel(
             self.conn_card,
@@ -327,7 +410,7 @@ class GK995WStudioApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=CYAN,
         )
-        self.conn_dot.grid(row=0, column=0, padx=(10, 4), pady=(8, 2), sticky="w")
+        self.conn_dot.grid(row=0, column=0, padx=(12, 4), pady=(10, 2), sticky="w")
 
         self.conn_mode_lbl = ctk.CTkLabel(
             self.conn_card,
@@ -336,14 +419,14 @@ class GK995WStudioApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
             anchor="w",
         )
-        self.conn_mode_lbl.grid(row=0, column=1, pady=(8, 2), sticky="w")
+        self.conn_mode_lbl.grid(row=0, column=1, pady=(10, 2), sticky="w")
 
         self.refresh_btn = ctk.CTkButton(
             self.conn_card,
             text="↻",
-            width=26,
-            height=24,
-            corner_radius=4,
+            width=28,
+            height=26,
+            corner_radius=10,
             fg_color=BG_INPUT,
             hover_color=HOVER_ROW,
             border_color=BORDER,
@@ -352,31 +435,31 @@ class GK995WStudioApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self.refresh_status_async,
         )
-        self.refresh_btn.grid(row=0, column=2, padx=(4, 8), pady=(6, 2), sticky="e")
+        self.refresh_btn.grid(row=0, column=2, padx=(4, 10), pady=(8, 2), sticky="e")
 
         self.hw_subtitle_label = ctk.CTkLabel(
             self.conn_card,
             text="Scanning HID...",
             font=ctk.CTkFont(family="Consolas", size=10),
             text_color=TEXT_DIM,
-            wraplength=164,
+            wraplength=172,
             justify="left",
             anchor="w",
         )
         self.hw_subtitle_label.grid(
-            row=1, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="w"
+            row=1, column=0, columnspan=3, padx=12, pady=(0, 6), sticky="w"
         )
 
         ctk.CTkFrame(
-            self.conn_card, width=164, height=1, fg_color=DIVIDER, corner_radius=0
-        ).grid(row=2, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="ew")
+            self.conn_card, width=172, height=1, fg_color=DIVIDER, corner_radius=0
+        ).grid(row=2, column=0, columnspan=3, padx=12, pady=(0, 6), sticky="ew")
 
         ctk.CTkLabel(
             self.conn_card,
             text="⚡ BATTERY",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             text_color=TEXT_DIM,
-        ).grid(row=3, column=0, columnspan=2, padx=(10, 4), pady=(0, 3), sticky="w")
+        ).grid(row=3, column=0, columnspan=2, padx=(12, 4), pady=(0, 3), sticky="w")
 
         self.batt_val_label = ctk.CTkLabel(
             self.conn_card,
@@ -384,30 +467,30 @@ class GK995WStudioApp(ctk.CTk):
             font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
             text_color=CYAN,
         )
-        self.batt_val_label.grid(row=3, column=2, padx=(4, 10), pady=(0, 3), sticky="e")
+        self.batt_val_label.grid(row=3, column=2, padx=(4, 12), pady=(0, 3), sticky="e")
 
         self.batt_bar = ctk.CTkProgressBar(
             self.conn_card,
-            width=164,
-            height=4,
-            corner_radius=2,
+            width=172,
+            height=5,
+            corner_radius=3,
             fg_color=BG_INPUT,
             progress_color=CYAN,
         )
         self.batt_bar.set(0.0)
-        self.batt_bar.grid(row=4, column=0, columnspan=3, padx=10, pady=(0, 4), sticky="ew")
+        self.batt_bar.grid(row=4, column=0, columnspan=3, padx=12, pady=(0, 4), sticky="ew")
 
         self.batt_hint_label = ctk.CTkLabel(
             self.conn_card,
             text="Checking battery...",
             font=ctk.CTkFont(family="Consolas", size=9),
             text_color=TEXT_DIM,
-            wraplength=164,
+            wraplength=172,
             justify="left",
             anchor="w",
         )
         self.batt_hint_label.grid(
-            row=5, column=0, columnspan=3, padx=10, pady=(0, 8), sticky="w"
+            row=5, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="w"
         )
 
         ctk.CTkSwitch(
@@ -415,19 +498,19 @@ class GK995WStudioApp(ctk.CTk):
             text="Pause Remaps",
             variable=self.pause_remaps_var,
             progress_color=AMBER_WARN,
-            button_color=TEXT_PRIMARY,
+            button_color=SWITCH_KNOB,
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._on_pause_remaps_toggle,
-        ).grid(row=1, column=0, pady=(0, 8), sticky="w")
+        ).grid(row=1, column=0, padx=4, pady=(0, 8), sticky="w")
 
         ctk.CTkButton(
             sb_bottom,
             text="Reset Remaps",
-            height=28,
-            corner_radius=6,
+            height=30,
+            corner_radius=12,
             fg_color=BG_CARD,
-            hover_color="#2A161D",
+            hover_color=DANGER_BG,
             border_color=ERROR_RED,
             border_width=1,
             text_color=ERROR_RED,
@@ -437,23 +520,29 @@ class GK995WStudioApp(ctk.CTk):
 
         # --- Right Main Workspace ---
         workspace = ctk.CTkFrame(self, fg_color=BG_APP, corner_radius=0)
-        workspace.grid(row=0, column=2, sticky="nsew")
+        workspace.grid(row=0, column=1, padx=(4, 12), pady=12, sticky="nsew")
         workspace.grid_columnconfigure(0, weight=1)
-        workspace.grid_rowconfigure(0, weight=0)  # Slim 48px top header
-        workspace.grid_rowconfigure(1, weight=0)  # 1px divider
-        workspace.grid_rowconfigure(2, weight=0)  # Hero 68-key stage
-        workspace.grid_rowconfigure(3, weight=1)  # Bottom inspector dock
-        workspace.grid_rowconfigure(4, weight=0)  # 1px divider
-        workspace.grid_rowconfigure(5, weight=0)  # Slim status bar
+        workspace.grid_rowconfigure(0, weight=0)  # Floating Topbar
+        workspace.grid_rowconfigure(1, weight=0)  # Hero 68-key stage
+        workspace.grid_rowconfigure(2, weight=1)  # Bottom inspector dock
+        workspace.grid_rowconfigure(3, weight=0)  # Slim status pill
 
-        # Slim 48px Top Header Bar
-        topbar = ctk.CTkFrame(workspace, height=48, fg_color=BG_SURFACE, corner_radius=0)
-        topbar.grid(row=0, column=0, sticky="ew")
+        # Floating Top Header Bar
+        topbar = ctk.CTkFrame(
+            workspace,
+            height=52,
+            fg_color=BG_SURFACE,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=16,
+        )
+        topbar.grid(row=0, column=0, pady=(0, 10), sticky="ew")
         topbar.grid_propagate(False)
         topbar.grid_columnconfigure(0, weight=1)
+        topbar.grid_rowconfigure(0, weight=1)
 
         title_wrap = ctk.CTkFrame(topbar, fg_color="transparent")
-        title_wrap.grid(row=0, column=0, padx=20, sticky="w")
+        title_wrap.grid(row=0, column=0, padx=(18, 8), sticky="w")
 
         self.page_title_label = ctk.CTkLabel(
             title_wrap,
@@ -472,7 +561,7 @@ class GK995WStudioApp(ctk.CTk):
         self.rgb_mode_banner.pack(side="left", padx=(14, 0))
 
         top_right = ctk.CTkFrame(topbar, fg_color="transparent")
-        top_right.grid(row=0, column=1, padx=16, sticky="e")
+        top_right.grid(row=0, column=1, padx=(8, 16), sticky="e")
 
         ctk.CTkLabel(
             top_right,
@@ -484,13 +573,16 @@ class GK995WStudioApp(ctk.CTk):
         self.quick_profile_menu = ctk.CTkOptionMenu(
             top_right,
             values=[p.name for p in self.profiles] or ["Cyber Sky"],
-            width=145,
+            width=150,
             height=28,
-            corner_radius=6,
+            corner_radius=12,
             fg_color=BG_CARD,
             button_color=BORDER,
             button_hover_color=HOVER_ROW,
             dropdown_fg_color=BG_CARD,
+            dropdown_hover_color=HOVER_ROW,
+            dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._on_quick_profile_select,
         )
@@ -501,17 +593,33 @@ class GK995WStudioApp(ctk.CTk):
             text="Live Apply",
             variable=self.live_apply_var,
             progress_color=CYAN,
-            button_color=TEXT_PRIMARY,
+            button_color=SWITCH_KNOB,
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         ).pack(side="left", padx=(0, 12))
 
+        self.theme_toggle_btn = ctk.CTkButton(
+            top_right,
+            text="☀ Light" if self.theme_mode == "light" else "☾ Dark",
+            width=76,
+            height=28,
+            corner_radius=12,
+            fg_color=BG_CARD,
+            hover_color=HOVER_ROW,
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self.toggle_theme,
+        )
+        self.theme_toggle_btn.pack(side="left", padx=(0, 10))
+
         ctk.CTkButton(
             top_right,
             text="To Tray",
-            width=66,
-            height=26,
-            corner_radius=6,
+            width=72,
+            height=28,
+            corner_radius=12,
             fg_color=BG_CARD,
             hover_color=HOVER_ROW,
             border_color=BORDER,
@@ -521,28 +629,25 @@ class GK995WStudioApp(ctk.CTk):
             command=self.hide_to_tray,
         ).pack(side="left")
 
-        ctk.CTkFrame(workspace, height=1, fg_color=DIVIDER, corner_radius=0).grid(
-            row=1, column=0, sticky="ew"
-        )
-
-        # Center Hero Stage (68-Key Visual Keyboard)
+        # Center Hero Stage (68-Key 3D Floating Visual Keyboard)
         hero = ctk.CTkFrame(
             workspace,
             fg_color=BG_CARD,
             border_color=BORDER,
             border_width=1,
-            corner_radius=6,
+            corner_radius=20,
         )
-        hero.grid(row=2, column=0, padx=18, pady=(12, 8), sticky="ew")
+        hero.grid(row=1, column=0, pady=(0, 10), sticky="ew")
         hero.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(hero)
 
         self.keyboard_canvas = GK995WKeyboardCanvas(
-            hero, on_key_select=self._on_canvas_key_select, height=230
+            hero, on_key_select=self._on_canvas_key_select, height=248, theme=self.theme_mode
         )
-        self.keyboard_canvas.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
+        self.keyboard_canvas.grid(row=0, column=0, padx=14, pady=(10, 4), sticky="ew")
 
         hero_bar = ctk.CTkFrame(hero, fg_color="transparent")
-        hero_bar.grid(row=1, column=0, padx=14, pady=(0, 7), sticky="ew")
+        hero_bar.grid(row=1, column=0, padx=18, pady=(0, 10), sticky="ew")
         hero_bar.grid_columnconfigure(1, weight=1)
 
         self.selected_key_label = ctk.CTkLabel(
@@ -561,17 +666,21 @@ class GK995WStudioApp(ctk.CTk):
         ).grid(row=0, column=1, sticky="e")
 
         # Bottom Inspector Dock
-        self.content_area = ctk.CTkFrame(workspace, fg_color="transparent")
-        self.content_area.grid(row=3, column=0, padx=18, pady=(0, 10), sticky="nsew")
+        self.content_area = ctk.CTkFrame(workspace, fg_color=BG_APP, corner_radius=0)
+        self.content_area.grid(row=2, column=0, pady=(0, 10), sticky="nsew")
         self.content_area.grid_rowconfigure(0, weight=1)
         self.content_area.grid_columnconfigure(0, weight=1)
 
-        # Slim Footer Status Strip
-        ctk.CTkFrame(workspace, height=1, fg_color=DIVIDER, corner_radius=0).grid(
-            row=4, column=0, sticky="ew"
+        # Slim Frosted Footer Status Pill
+        footer = ctk.CTkFrame(
+            workspace,
+            height=34,
+            fg_color=BG_SURFACE,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
         )
-        footer = ctk.CTkFrame(workspace, height=30, fg_color=BG_SURFACE, corner_radius=0)
-        footer.grid(row=5, column=0, sticky="ew")
+        footer.grid(row=3, column=0, sticky="ew")
         footer.grid_propagate(False)
 
         self.status_label = ctk.CTkLabel(
@@ -580,27 +689,98 @@ class GK995WStudioApp(ctk.CTk):
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=TEXT_MUTED,
         )
-        self.status_label.pack(side="left", padx=18, pady=4)
+        self.status_label.pack(side="left", padx=16, pady=6)
 
-    def select_tab(self, tab_key: str) -> None:
+    def _on_nav_hover(self, tab_key: str, entering: bool) -> None:
+        if tab_key == self._active_tab or tab_key not in self._nav_rows:
+            return
+        row_frame, _bar, btn = self._nav_rows[tab_key]
+        if entering:
+            row_frame.configure(fg_color=BG_CARD_HOVER, border_color=DIVIDER)
+            btn.configure(text_color=TEXT_PRIMARY)
+        else:
+            row_frame.configure(fg_color=BG_SURFACE, border_color=BG_SURFACE)
+            btn.configure(text_color=TEXT_MUTED)
+
+    def select_tab(self, tab_key: str, animate: bool = True) -> None:
+        prev_key = self._active_tab
         self._active_tab = tab_key
         self.page_title_label.configure(text=self._page_titles.get(tab_key, "STUDIO"))
 
-        for k, frame in self._tabs.items():
-            if k == tab_key:
-                frame.grid(row=0, column=0, sticky="nsew")
-            else:
-                frame.grid_forget()
+        if self._tab_anim_job is not None:
+            try:
+                self.after_cancel(self._tab_anim_job)
+            except Exception:
+                pass
+            self._tab_anim_job = None
 
+        if self._nav_anim_job is not None:
+            try:
+                self.after_cancel(self._nav_anim_job)
+            except Exception:
+                pass
+            self._nav_anim_job = None
+
+        for k, frame in self._tabs.items():
+            if k != tab_key:
+                frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+
+        active_bar: ctk.CTkFrame | None = None
         for k, (row_frame, bar, btn) in self._nav_rows.items():
             if k == tab_key:
-                row_frame.configure(fg_color=HOVER_ROW)
+                row_frame.configure(fg_color=HOVER_ROW, border_color=BORDER)
                 bar.configure(fg_color=CYAN)
                 btn.configure(text_color=TEXT_PRIMARY)
+                active_bar = bar
             else:
-                row_frame.configure(fg_color="transparent")
-                bar.configure(fg_color="transparent")
+                row_frame.configure(fg_color=BG_SURFACE, border_color=BG_SURFACE)
+                bar.configure(fg_color=BG_SURFACE, height=14)
                 btn.configure(text_color=TEXT_MUTED)
+
+        target_frame = self._tabs.get(tab_key)
+        if target_frame is None:
+            return
+
+        if not animate or prev_key == tab_key or not self.winfo_viewable():
+            target_frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            target_frame.tkraise()
+            if active_bar is not None:
+                active_bar.configure(height=18)
+            self.update_idletasks()
+            return
+
+        old_idx = self._tab_order.index(prev_key) if prev_key in self._tab_order else 0
+        new_idx = self._tab_order.index(tab_key) if tab_key in self._tab_order else 0
+        start_dx = 14 if new_idx >= old_idx else -14
+
+        target_frame.place(x=start_dx, y=0, relwidth=1.0, relheight=1.0)
+        target_frame.tkraise()
+        if active_bar is not None:
+            active_bar.configure(height=6)
+        self.update_idletasks()
+
+        start_ts = time.monotonic()
+        duration = 0.14
+
+        def _step() -> None:
+            if self._exiting or self._active_tab != tab_key:
+                self._tab_anim_job = None
+                return
+            p = min(1.0, (time.monotonic() - start_ts) / duration)
+            eased = 1.0 - (1.0 - p) ** 3
+            dx = int(round(start_dx * (1.0 - eased)))
+            target_frame.place(x=dx, y=0, relwidth=1.0, relheight=1.0)
+            if active_bar is not None:
+                active_bar.configure(height=int(round(6 + 12 * eased)))
+            if p < 1.0:
+                self._tab_anim_job = self.after(16, _step)
+            else:
+                target_frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+                if active_bar is not None:
+                    active_bar.configure(height=18)
+                self._tab_anim_job = None
+
+        self._tab_anim_job = self.after(16, _step)
 
     def _on_canvas_key_select(self, key_name: str, selected_keys: set[str]) -> None:
         count = len(selected_keys)
@@ -626,6 +806,10 @@ class GK995WStudioApp(ctk.CTk):
         if self._active_tab == "macro":
             self.macro_trig_entry.delete(0, "end")
             self.macro_trig_entry.insert(0, key_name)
+        elif self._active_tab == "rgb":
+            self.auto_color_var.set(False)
+            self._sync_canvas_lighting()
+            self._maybe_live_apply()
 
     def _refresh_keyboard_badges(self) -> None:
         remapped = set(self.remaps_base.keys()) | set(self.remaps_layer2.keys())
@@ -649,7 +833,8 @@ class GK995WStudioApp(ctk.CTk):
     # Page 1: Lighting (3-Column Esports Grid)
     # =========================================================================
     def _build_rgb_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["rgb"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
@@ -658,60 +843,99 @@ class GK995WStudioApp(ctk.CTk):
 
         # Col 1: COLOR
         col1 = ctk.CTkFrame(
-            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6
+            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18
         )
-        col1.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
+        col1.grid(row=0, column=0, padx=(0, 7), sticky="nsew")
         col1.grid_columnconfigure(0, weight=1)
+        col1.grid_rowconfigure(3, weight=1)
+        self._bind_card_hover(col1, tint=False)
+
+        color_hdr = ctk.CTkFrame(col1, fg_color="transparent")
+        color_hdr.grid(row=0, column=0, padx=18, pady=(12, 6), sticky="ew")
+        color_hdr.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            col1, text="COLOR", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=CYAN
-        ).grid(row=0, column=0, padx=14, pady=(10, 6), sticky="w")
+            color_hdr, text="COLOR", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=CYAN
+        ).grid(row=0, column=0, sticky="w")
 
-        swatch_row = ctk.CTkFrame(col1, fg_color=BG_INPUT, border_color=BORDER, border_width=1, corner_radius=6)
-        swatch_row.grid(row=1, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self.color_view_seg = ctk.CTkSegmentedButton(
+            color_hdr,
+            values=["RGB", "Wheel & HSL"],
+            height=24,
+            corner_radius=10,
+            fg_color=BG_INPUT,
+            selected_color=CYAN,
+            selected_hover_color=CYAN_HOVER,
+            unselected_color=BG_INPUT,
+            unselected_hover_color=HOVER_ROW,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._on_color_view_change,
+        )
+        self.color_view_seg.set("RGB")
+        self.color_view_seg.grid(row=0, column=1, sticky="e")
+
+        swatch_row = ctk.CTkFrame(col1, fg_color=BG_INPUT, border_color=BORDER, border_width=1, corner_radius=12)
+        swatch_row.grid(row=1, column=0, padx=18, pady=(0, 8), sticky="ew")
         swatch_row.grid_columnconfigure(1, weight=1)
 
-        self.color_swatch = ctk.CTkFrame(swatch_row, width=38, height=28, corner_radius=4, fg_color="#00E5FF")
-        self.color_swatch.grid(row=0, column=0, padx=8, pady=6)
+        self.color_swatch = ctk.CTkFrame(swatch_row, width=40, height=30, corner_radius=8, fg_color="#FF1A2D")
+        self.color_swatch.grid(row=0, column=0, padx=10, pady=7)
         self.color_swatch.grid_propagate(False)
 
         self.color_info_label = ctk.CTkLabel(
-            swatch_row, text="#00E5FF  0,229,255", font=ctk.CTkFont(family="Consolas", size=11, weight="bold"), text_color=TEXT_PRIMARY
+            swatch_row, text="#FF1A2D  255,26,45", font=ctk.CTkFont(family="Consolas", size=11, weight="bold"), text_color=TEXT_PRIMARY
         )
         self.color_info_label.grid(row=0, column=1, padx=4, sticky="w")
 
         hex_row = ctk.CTkFrame(col1, fg_color="transparent")
-        hex_row.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="ew")
+        hex_row.grid(row=2, column=0, padx=18, pady=(0, 8), sticky="ew")
         hex_row.grid_columnconfigure(0, weight=1)
         self.hex_entry = ctk.CTkEntry(
-            hex_row, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER, font=ctk.CTkFont(family="Consolas", size=12)
+            hex_row, height=30, corner_radius=12, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY, font=ctk.CTkFont(family="Consolas", size=12)
         )
         self.hex_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
         self.hex_entry.bind("<Return>", lambda _e: self._on_hex_submit())
         ctk.CTkButton(
-            hex_row, text="SET HEX", width=72, height=28, corner_radius=6, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=CYAN, border_width=1, text_color=CYAN, font=ctk.CTkFont(size=11, weight="bold"), command=self._on_hex_submit
-        ).grid(row=0, column=1)
+            hex_row, text="SET HEX", width=68, height=30, corner_radius=12, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=CYAN, border_width=1, text_color=CYAN, font=ctk.CTkFont(size=11, weight="bold"), command=self._on_hex_submit
+        ).grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            hex_row, text="◎ PICK", width=66, height=30, corner_radius=12, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=BORDER, border_width=1, text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self._launch_eyedropper
+        ).grid(row=0, column=2)
 
-        sliders = ctk.CTkFrame(col1, fg_color="transparent")
-        sliders.grid(row=3, column=0, padx=14, pady=(0, 10), sticky="ew")
-        sliders.grid_columnconfigure(1, weight=1)
-        self.r_slider, self.r_label = self._make_rgb_row(sliders, 0, "R", ERROR_RED, self.r_val, self._on_rgb_slider)
-        self.g_slider, self.g_label = self._make_rgb_row(sliders, 1, "G", SUCCESS_GREEN, self.g_val, self._on_rgb_slider)
-        self.b_slider, self.b_label = self._make_rgb_row(sliders, 2, "B", CYAN, self.b_val, self._on_rgb_slider)
+        self.color_mode_host = ctk.CTkFrame(col1, fg_color=BG_CARD, corner_radius=0)
+        self.color_mode_host.grid(row=3, column=0, padx=14, pady=(0, 10), sticky="nsew")
+
+        self.rgb_sliders_frame = ctk.CTkFrame(self.color_mode_host, fg_color=BG_CARD, corner_radius=0)
+        self.rgb_sliders_frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self.rgb_sliders_frame.grid_columnconfigure(1, weight=1)
+        self.r_slider, self.r_label = self._make_rgb_row(self.rgb_sliders_frame, 0, "R", ERROR_RED, self.r_val, self._on_rgb_slider)
+        self.g_slider, self.g_label = self._make_rgb_row(self.rgb_sliders_frame, 1, "G", SUCCESS_GREEN, self.g_val, self._on_rgb_slider)
+        self.b_slider, self.b_label = self._make_rgb_row(self.rgb_sliders_frame, 2, "B", BLUE_CHANNEL, self.b_val, self._on_rgb_slider)
+
+        self.color_studio_panel = ColorWheelHSLPanel(
+            self.color_mode_host,
+            on_color_change=self._on_studio_color_change,
+            on_pick=self._launch_eyedropper,
+            theme=self.theme_mode,
+        )
+        self.color_studio_panel.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self.rgb_sliders_frame.tkraise()
 
         # Col 2: PRESETS & MODE
         col2 = ctk.CTkFrame(
-            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6
+            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18
         )
-        col2.grid(row=0, column=1, padx=6, sticky="nsew")
+        col2.grid(row=0, column=1, padx=7, sticky="nsew")
         col2.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(col2)
 
         ctk.CTkLabel(
             col2, text="PRESETS & EFFECT", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=VIOLET
-        ).grid(row=0, column=0, padx=14, pady=(10, 6), sticky="w")
+        ).grid(row=0, column=0, padx=18, pady=(14, 8), sticky="w")
 
         presets = ctk.CTkFrame(col2, fg_color="transparent")
-        presets.grid(row=1, column=0, padx=12, pady=(0, 10), sticky="ew")
+        presets.grid(row=1, column=0, padx=15, pady=(0, 10), sticky="ew")
         for col in range(2):
             presets.grid_columnconfigure(col, weight=1)
         for idx, (name, hex_col, rgb) in enumerate(PRESETS):
@@ -719,110 +943,118 @@ class GK995WStudioApp(ctk.CTk):
             ctk.CTkButton(
                 presets,
                 text=name,
-                height=26,
-                corner_radius=4,
+                height=28,
+                corner_radius=12,
                 font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
                 fg_color=BG_INPUT,
                 hover_color=HOVER_ROW,
-                border_color=hex_col,
+                border_color=("#CBD5E1", "#FFFFFF") if hex_col == "#FFFFFF" else hex_col,
                 border_width=1,
                 text_color=TEXT_PRIMARY,
                 command=lambda c=rgb: self._apply_preset(c),
-            ).grid(row=r_idx, column=c_idx, padx=3, pady=3, sticky="ew")
+            ).grid(row=r_idx, column=c_idx, padx=4, pady=3, sticky="ew")
 
         self.mode_menu = ctk.CTkOptionMenu(
             col2,
             values=self._mode_labels,
-            height=30,
-            corner_radius=6,
+            height=32,
+            corner_radius=12,
             fg_color=BG_INPUT,
             button_color=VIOLET,
             button_hover_color=VIOLET_HOVER,
             dropdown_fg_color=BG_CARD,
+            dropdown_hover_color=HOVER_ROW,
+            dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._on_mode_change,
         )
         self.mode_menu.set(self._id_to_label[self.mode_id])
-        self.mode_menu.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self.mode_menu.grid(row=2, column=0, padx=18, pady=(0, 8), sticky="ew")
 
         self.auto_color_switch = ctk.CTkSwitch(
             col2,
             text="Rainbow / Auto Color",
             variable=self.auto_color_var,
             progress_color=VIOLET,
-            button_color=TEXT_PRIMARY,
+            button_color=SWITCH_KNOB,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._maybe_live_apply,
         )
-        self.auto_color_switch.grid(row=3, column=0, padx=14, pady=(0, 10), sticky="w")
+        self.auto_color_switch.grid(row=3, column=0, padx=18, pady=(0, 12), sticky="w")
 
         # Col 3: INTENSITY & OUTPUT
         col3 = ctk.CTkFrame(
-            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6
+            tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18
         )
-        col3.grid(row=0, column=2, padx=(6, 0), sticky="nsew")
+        col3.grid(row=0, column=2, padx=(7, 0), sticky="nsew")
         col3.grid_columnconfigure(0, weight=1)
         col3.grid_rowconfigure(5, weight=1)
+        self._bind_card_hover(col3)
 
         ctk.CTkLabel(
             col3, text="INTENSITY & OUTPUT", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=CYAN
-        ).grid(row=0, column=0, padx=14, pady=(10, 6), sticky="w")
+        ).grid(row=0, column=0, padx=18, pady=(14, 8), sticky="w")
 
         bh = ctk.CTkFrame(col3, fg_color="transparent")
-        bh.grid(row=1, column=0, padx=14, sticky="ew")
+        bh.grid(row=1, column=0, padx=18, sticky="ew")
         bh.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(bh, text="BRIGHTNESS", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=0, sticky="w")
         self.bright_val_label = ctk.CTkLabel(bh, text="255", text_color=CYAN, font=ctk.CTkFont(family="Consolas", size=12, weight="bold"))
         self.bright_val_label.grid(row=0, column=1, sticky="e")
 
         self.bright_slider = ctk.CTkSlider(
-            col3, from_=0, to=255, number_of_steps=255, height=14, progress_color=CYAN, button_color=TEXT_PRIMARY, command=self._on_bright_slider
+            col3, from_=0, to=255, number_of_steps=255, height=16, progress_color=CYAN, button_color=TEXT_PRIMARY, command=self._on_bright_slider
         )
         self.bright_slider.set(self.brightness_val)
-        self.bright_slider.grid(row=2, column=0, padx=14, pady=(2, 10), sticky="ew")
+        self.bright_slider.grid(row=2, column=0, padx=18, pady=(2, 10), sticky="ew")
 
         sh = ctk.CTkFrame(col3, fg_color="transparent")
-        sh.grid(row=3, column=0, padx=14, sticky="ew")
+        sh.grid(row=3, column=0, padx=18, sticky="ew")
         sh.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(sh, text="SPEED (1–5)", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=0, sticky="w")
         self.speed_val_label = ctk.CTkLabel(sh, text="1", text_color=VIOLET, font=ctk.CTkFont(family="Consolas", size=12, weight="bold"))
         self.speed_val_label.grid(row=0, column=1, sticky="e")
 
         self.speed_slider = ctk.CTkSlider(
-            col3, from_=1, to=5, number_of_steps=4, height=14, progress_color=VIOLET, button_color=TEXT_PRIMARY, command=self._on_speed_slider
+            col3, from_=1, to=5, number_of_steps=4, height=16, progress_color=VIOLET, button_color=TEXT_PRIMARY, command=self._on_speed_slider
         )
         self.speed_slider.set(self.speed_val)
-        self.speed_slider.grid(row=4, column=0, padx=14, pady=(2, 4), sticky="ew")
+        self.speed_slider.grid(row=4, column=0, padx=18, pady=(2, 4), sticky="ew")
 
         self.speed_note_label = ctk.CTkLabel(col3, text="", font=ctk.CTkFont(family="Consolas", size=10), text_color=TEXT_DIM)
-        self.speed_note_label.grid(row=5, column=0, padx=14, pady=(2, 8), sticky="nw")
+        self.speed_note_label.grid(row=5, column=0, padx=18, pady=(2, 8), sticky="nw")
 
         self.apply_btn = ctk.CTkButton(
             col3,
             text="APPLY LIGHTING",
-            height=34,
-            corner_radius=4,
+            height=40,
+            corner_radius=14,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             fg_color=CYAN,
             hover_color=CYAN_HOVER,
+            border_color=APPLY_SHADOW_BG,
+            border_width=1,
             text_color="#FFFFFF",
             command=self.apply_lighting_async,
         )
-        self.apply_btn.grid(row=6, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.apply_btn.grid(row=6, column=0, padx=18, pady=(0, 14), sticky="ew")
 
     # =========================================================================
     # Page 2: Key Remap (2-Column Grid)
     # =========================================================================
     def _build_remap_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["remap"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
         tab.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        left.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
+        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        left.grid(row=0, column=0, padx=(0, 7), sticky="nsew")
         left.grid_columnconfigure(1, weight=1)
+        self._bind_card_hover(left)
 
         ctk.CTkLabel(left, text="BINDING EDITOR", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
             row=0, column=0, columnspan=2, padx=14, pady=(10, 8), sticky="w"
@@ -875,55 +1107,59 @@ class GK995WStudioApp(ctk.CTk):
         self.remap_target_entry.grid(row=5, column=1, padx=(0, 14), pady=4, sticky="ew")
 
         ctk.CTkButton(
-            left, text="ADD REMAP", height=32, corner_radius=4, fg_color=CYAN, hover_color=CYAN_HOVER, text_color="#FFFFFF", font=ctk.CTkFont(size=12, weight="bold"), command=self._add_remap
-        ).grid(row=6, column=0, columnspan=2, padx=14, pady=(10, 12), sticky="ew")
+            left, text="ADD REMAP", height=34, corner_radius=12, fg_color=CYAN, hover_color=CYAN_HOVER, text_color="#FFFFFF", font=ctk.CTkFont(size=12, weight="bold"), command=self._add_remap
+        ).grid(row=6, column=0, columnspan=2, padx=14, pady=(10, 14), sticky="ew")
 
-        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        right.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
+        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        right.grid(row=0, column=1, padx=(7, 0), sticky="nsew")
         right.grid_rowconfigure(1, weight=1)
         right.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(right)
         ctk.CTkLabel(right, text="ACTIVE REMAPS", font=ctk.CTkFont(size=11, weight="bold"), text_color=VIOLET).grid(
             row=0, column=0, padx=14, pady=(10, 4), sticky="w"
         )
-        self.remap_scroll = ctk.CTkScrollableFrame(right, fg_color="transparent")
+        self.remap_scroll = ctk.CTkScrollableFrame(right, fg_color=BG_CARD)
         self.remap_scroll.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
 
     # =========================================================================
     # Page 3: Macros (2-Column Grid)
     # =========================================================================
     def _build_macro_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["macro"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=2)
         tab.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        left.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
+        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        left.grid(row=0, column=0, padx=(0, 7), sticky="nsew")
         left.grid_rowconfigure(1, weight=1)
         left.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(left)
         ctk.CTkLabel(left, text="SAVED MACROS", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
-            row=0, column=0, padx=14, pady=(10, 4), sticky="w"
+            row=0, column=0, padx=16, pady=(14, 4), sticky="w"
         )
-        self.macro_list_scroll = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        self.macro_list_scroll.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        self.macro_list_scroll = ctk.CTkScrollableFrame(left, fg_color=BG_CARD)
+        self.macro_list_scroll.grid(row=1, column=0, padx=10, pady=(0, 10), sticky="nsew")
 
-        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        right.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
+        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        right.grid(row=0, column=1, padx=(7, 0), sticky="nsew")
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(2, weight=1)
+        self._bind_card_hover(right)
 
         meta = ctk.CTkFrame(right, fg_color="transparent")
         meta.grid(row=0, column=0, padx=14, pady=(10, 6), sticky="ew")
-        self.macro_name_entry = ctk.CTkEntry(meta, placeholder_text="Macro Name", width=150, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER)
+        self.macro_name_entry = ctk.CTkEntry(meta, placeholder_text="Macro Name", width=150, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY)
         self.macro_name_entry.pack(side="left", padx=(0, 6))
-        self.macro_trig_entry = ctk.CTkEntry(meta, placeholder_text="Trigger Key", width=150, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER, font=ctk.CTkFont(family="Consolas", size=12))
+        self.macro_trig_entry = ctk.CTkEntry(meta, placeholder_text="Trigger Key", width=150, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY, font=ctk.CTkFont(family="Consolas", size=12))
         self.macro_trig_entry.pack(side="left", padx=(0, 6))
-        self.macro_mode_menu = ctk.CTkOptionMenu(meta, values=["single", "hold", "toggle"], width=86, height=28, corner_radius=6, fg_color=BG_INPUT, button_color=VIOLET)
+        self.macro_mode_menu = ctk.CTkOptionMenu(meta, values=["single", "hold", "toggle"], width=86, height=28, corner_radius=6, fg_color=BG_INPUT, button_color=VIOLET, text_color=TEXT_PRIMARY, dropdown_fg_color=BG_CARD, dropdown_text_color=TEXT_PRIMARY, dropdown_hover_color=HOVER_ROW)
         self.macro_mode_menu.set("single")
         self.macro_mode_menu.pack(side="left", padx=(0, 8))
         self.record_btn = ctk.CTkButton(
-            meta, text="● RECORD", width=86, height=28, corner_radius=6, fg_color="#2A161D", border_color=ERROR_RED, border_width=1, text_color=ERROR_RED, font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_macro_record
+            meta, text="● RECORD", width=86, height=28, corner_radius=6, fg_color=DANGER_BG, border_color=ERROR_RED, border_width=1, text_color=ERROR_RED, font=ctk.CTkFont(size=11, weight="bold"), command=self._toggle_macro_record
         )
         self.record_btn.pack(side="left")
 
@@ -949,24 +1185,31 @@ class GK995WStudioApp(ctk.CTk):
     # Page 4: Reactive Sync (2-Column Grid)
     # =========================================================================
     def _build_reactive_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["reactive"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
         tab.grid_rowconfigure(1, weight=1)
 
-        top = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        top.grid(row=0, column=0, columnspan=2, pady=(0, 8), sticky="ew")
+        top = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        top.grid(row=0, column=0, columnspan=2, pady=(0, 10), sticky="ew")
+        self._bind_card_hover(top)
         ctk.CTkLabel(top, text="REACTIVE ENGINE", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).pack(side="left", padx=14, pady=8)
         self.reactive_mode_var = ctk.StringVar(value="Off")
         self.reactive_seg = ctk.CTkSegmentedButton(
-            top, values=["Off", "Audio / Music Sync", "Screen / Ambient Sync"], variable=self.reactive_mode_var, corner_radius=6, selected_color=VIOLET, selected_hover_color=VIOLET_HOVER, command=self._on_reactive_mode_change
+            top, values=["Off", "Audio / Music Sync", "Screen / Ambient Sync", "CPU Temp Sync"], variable=self.reactive_mode_var, corner_radius=6, selected_color=VIOLET, selected_hover_color=VIOLET_HOVER, command=self._on_reactive_mode_change
         )
         self.reactive_seg.pack(side="left", padx=10, pady=8)
+        self.cpu_readout_label = ctk.CTkLabel(
+            top, text="", font=ctk.CTkFont(family="Consolas", size=12, weight="bold"), text_color=CYAN
+        )
+        self.cpu_readout_label.pack(side="right", padx=14)
 
-        audio_box = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        audio_box.grid(row=1, column=0, padx=(0, 6), sticky="nsew")
+        audio_box = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        audio_box.grid(row=1, column=0, padx=(0, 7), sticky="nsew")
         audio_box.grid_columnconfigure(1, weight=1)
+        self._bind_card_hover(audio_box)
         ctk.CTkLabel(audio_box, text="AUDIO / MUSIC SYNC", font=ctk.CTkFont(size=11, weight="bold"), text_color=VIOLET).grid(row=0, column=0, columnspan=2, padx=14, pady=(10, 8), sticky="w")
         ctk.CTkLabel(audio_box, text="Style", text_color=TEXT_MUTED).grid(row=1, column=0, padx=14, pady=4, sticky="w")
         self.audio_style_menu = ctk.CTkOptionMenu(
@@ -982,9 +1225,10 @@ class GK995WStudioApp(ctk.CTk):
         self.audio_meter.set(0.0)
         self.audio_meter.grid(row=3, column=1, padx=14, pady=8, sticky="ew")
 
-        amb_box = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        amb_box.grid(row=1, column=1, padx=(6, 0), sticky="nsew")
+        amb_box = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        amb_box.grid(row=1, column=1, padx=(7, 0), sticky="nsew")
         amb_box.grid_columnconfigure(1, weight=1)
+        self._bind_card_hover(amb_box)
         ctk.CTkLabel(amb_box, text="SCREEN / AMBIENT SYNC", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(row=0, column=0, columnspan=2, padx=14, pady=(10, 8), sticky="w")
         ctk.CTkLabel(amb_box, text="Smoothing", text_color=TEXT_MUTED).grid(row=1, column=0, padx=14, pady=4, sticky="w")
         sm = ctk.CTkSlider(amb_box, from_=0.0, to=0.85, height=14, progress_color=CYAN, command=lambda v: setattr(self.reactive_engine, "ambient_smoothing", float(v)))
@@ -1002,34 +1246,46 @@ class GK995WStudioApp(ctk.CTk):
     # Page 5: Game Mode & Profiles (2-Column Grid)
     # =========================================================================
     def _build_extras_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["extras"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
         tab.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        left.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
+        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        left.grid(row=0, column=0, padx=(0, 7), sticky="nsew")
         left.grid_columnconfigure(0, weight=1)
         left.grid_rowconfigure(3, weight=1)
+        self._bind_card_hover(left)
 
         ctk.CTkLabel(left, text="GAME MODE & PER-APP PROFILES", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
             row=0, column=0, padx=14, pady=(10, 6), sticky="w"
         )
         ctk.CTkSwitch(
             left, text="Game Mode (Block Win, Alt+Tab, Alt+Esc)", variable=self.game_mode_var, progress_color=VIOLET, button_color=TEXT_PRIMARY, command=self._on_game_mode_toggle
-        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
+        ).grid(row=1, column=0, padx=14, pady=(0, 6), sticky="w")
+
+        def_row = ctk.CTkFrame(left, fg_color="transparent")
+        def_row.grid(row=2, column=0, padx=14, pady=(0, 6), sticky="ew")
+        ctk.CTkLabel(def_row, text="Default Desktop Profile:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 6))
+        self.default_prof_menu = ctk.CTkOptionMenu(
+            def_row, values=[p.name for p in self.profiles] or ["Cyber Sky"], width=150, height=26, corner_radius=4, fg_color=BG_INPUT, button_color=BORDER, command=self._on_default_profile_change
+        )
+        if self.settings.default_profile:
+            self.default_prof_menu.set(self.settings.default_profile)
+        self.default_prof_menu.pack(side="left")
 
         add_rule = ctk.CTkFrame(left, fg_color="transparent")
-        add_rule.grid(row=2, column=0, padx=14, pady=(0, 6), sticky="ew")
+        add_rule.grid(row=3, column=0, padx=14, pady=(0, 6), sticky="ew")
         self.app_match_entry = ctk.CTkEntry(add_rule, placeholder_text="App e.g. Code.exe", width=150, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER)
         self.app_match_entry.pack(side="left", padx=(0, 6))
         self.app_prof_menu = ctk.CTkOptionMenu(add_rule, values=[p.name for p in self.profiles] or ["Cyber Sky"], width=130, height=28, corner_radius=6, fg_color=BG_INPUT, button_color=VIOLET)
         self.app_prof_menu.pack(side="left", padx=(0, 6))
         ctk.CTkButton(add_rule, text="ADD RULE", width=80, height=28, corner_radius=4, fg_color=CYAN, hover_color=CYAN_HOVER, text_color="#FFFFFF", font=ctk.CTkFont(size=11, weight="bold"), command=self._add_app_rule).pack(side="left")
 
-        self.app_rules_scroll = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        self.app_rules_scroll.grid(row=3, column=0, padx=10, pady=(0, 10), sticky="nsew")
+        self.app_rules_scroll = ctk.CTkScrollableFrame(left, fg_color=BG_CARD)
+        self.app_rules_scroll.grid(row=4, column=0, padx=10, pady=(0, 10), sticky="nsew")
 
         right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
         right.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
@@ -1046,69 +1302,97 @@ class GK995WStudioApp(ctk.CTk):
         ctk.CTkButton(pa, text="SAVE", width=82, height=28, corner_radius=6, fg_color=VIOLET, hover_color=VIOLET_HOVER, font=ctk.CTkFont(size=11, weight="bold"), command=self._save_current_profile).pack(side="left", padx=(0, 8))
         ctk.CTkButton(pa, text="DELETE", width=72, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=ERROR_RED, border_width=1, text_color=ERROR_RED, font=ctk.CTkFont(size=11, weight="bold"), command=self._delete_selected_profile).pack(side="left")
 
-        self.profiles_list_frame = ctk.CTkScrollableFrame(right, fg_color="transparent")
+        self.profiles_list_frame = ctk.CTkScrollableFrame(right, fg_color=BG_CARD)
         self.profiles_list_frame.grid(row=2, column=0, padx=10, pady=(0, 10), sticky="nsew")
 
     # =========================================================================
     # Page 6: Settings (2-Column Grid)
     # =========================================================================
     def _build_settings_tab(self) -> None:
-        tab = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        tab = ctk.CTkFrame(self.content_area, fg_color=BG_APP, corner_radius=0)
+        tab.place(x=0, y=0, relwidth=1.0, relheight=1.0)
         self._tabs["settings"] = tab
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
         tab.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        left.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
+        left = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        left.grid(row=0, column=0, padx=(0, 7), sticky="nsew")
         left.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(left)
 
-        ctk.CTkLabel(left, text="HARDWARE SYNC & POWER", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
-            row=0, column=0, padx=14, pady=(10, 8), sticky="w"
+        ctk.CTkLabel(left, text="HARDWARE SYNC & AUTO-START", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
+            row=0, column=0, padx=14, pady=(10, 6), sticky="w"
         )
         ctk.CTkSwitch(
             left, text="Auto-Sync with Keyboard Fn Keys (1.5s)", variable=self.auto_sync_var, progress_color=SUCCESS_GREEN, command=self._save_settings
-        ).grid(row=1, column=0, padx=14, pady=4, sticky="w")
+        ).grid(row=1, column=0, padx=14, pady=3, sticky="w")
         ctk.CTkSwitch(
             left, text="Invert Speed Direction (1 ↔ 5)", variable=self.invert_speed_var, progress_color=VIOLET, command=self._on_invert_speed_toggle
-        ).grid(row=2, column=0, padx=14, pady=4, sticky="w")
+        ).grid(row=2, column=0, padx=14, pady=3, sticky="w")
         ctk.CTkSwitch(
-            left, text="Idle Sleep Dimmer (Wired RGB)", variable=self.idle_dim_var, progress_color=CYAN, command=self._save_settings
-        ).grid(row=3, column=0, padx=14, pady=(8, 4), sticky="w")
+            left, text="Start minimized to System Tray with Windows", variable=self.autostart_var, progress_color=CYAN, command=self._on_autostart_toggle
+        ).grid(row=3, column=0, padx=14, pady=3, sticky="w")
+        ctk.CTkSwitch(
+            left, text="Idle Sleep Dimmer (Wired RGB)", variable=self.idle_dim_var, progress_color=CYAN, button_color=SWITCH_KNOB, command=self._save_settings
+        ).grid(row=4, column=0, padx=14, pady=(4, 2), sticky="w")
+        ctk.CTkSwitch(
+            left, text="Light Mode (Frosted Porcelain Theme)", variable=self.light_mode_var, progress_color=CYAN, button_color=SWITCH_KNOB, command=self._on_theme_switch_toggle
+        ).grid(row=5, column=0, padx=14, pady=(2, 2), sticky="w")
 
         idle_row = ctk.CTkFrame(left, fg_color="transparent")
-        idle_row.grid(row=4, column=0, padx=14, pady=(2, 12), sticky="ew")
-        ctk.CTkLabel(idle_row, text="Idle Minutes:", text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        idle_min_entry = ctk.CTkEntry(idle_row, textvariable=self.idle_min_var, width=52, height=28, corner_radius=6, fg_color=BG_INPUT, border_color=BORDER, font=ctk.CTkFont(family="Consolas", size=12))
-        idle_min_entry.pack(side="left", padx=(0, 14))
+        idle_row.grid(row=6, column=0, padx=14, pady=(2, 10), sticky="ew")
+        ctk.CTkLabel(idle_row, text="Idle Min:", text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        idle_min_entry = ctk.CTkEntry(idle_row, textvariable=self.idle_min_var, width=46, height=26, corner_radius=4, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY, font=ctk.CTkFont(family="Consolas", size=11))
+        idle_min_entry.pack(side="left", padx=(0, 10))
         idle_min_entry.bind("<FocusOut>", lambda _e: self._save_settings())
-        ctk.CTkLabel(idle_row, text="Dim Brightness:", text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        ctk.CTkSlider(idle_row, from_=0, to=100, variable=self.idle_bright_var, width=110, height=14, progress_color=CYAN, command=lambda _v: self._save_settings()).pack(side="left")
+        ctk.CTkLabel(idle_row, text="Dim:", text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        ctk.CTkSlider(idle_row, from_=0, to=100, variable=self.idle_bright_var, width=100, height=14, progress_color=CYAN, command=lambda _v: self._save_settings()).pack(side="left")
 
-        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=6)
-        right.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
+        right = ctk.CTkFrame(tab, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=18)
+        right.grid(row=0, column=1, padx=(7, 0), sticky="nsew")
         right.grid_columnconfigure(0, weight=1)
+        self._bind_card_hover(right)
 
-        ctk.CTkLabel(right, text="DEVICE & SYSTEM", font=ctk.CTkFont(size=11, weight="bold"), text_color=VIOLET).grid(
-            row=0, column=0, padx=14, pady=(10, 8), sticky="w"
+        ctk.CTkLabel(right, text="GLOBAL HOTKEYS, BACKUP & ABOUT", font=ctk.CTkFont(size=11, weight="bold"), text_color=CYAN).grid(
+            row=0, column=0, padx=14, pady=(10, 6), sticky="w"
         )
-        self.diag_label = ctk.CTkLabel(
-            right,
-            text="Protocol: 55 01 -> 55 05 -> 55 06 -> 55 02 (IF2 / 0xFF00 / 64B)\nRead-only 2.4GHz & Bluetooth OS fallback enabled.",
-            font=ctk.CTkFont(family="Consolas", size=11),
-            text_color=TEXT_MUTED,
-            justify="left",
-        )
-        self.diag_label.grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
 
-        btn_row = ctk.CTkFrame(right, fg_color="transparent")
-        btn_row.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        hk_row = ctk.CTkFrame(right, fg_color="transparent")
+        hk_row.grid(row=1, column=0, padx=14, pady=(0, 8), sticky="ew")
+        ctk.CTkLabel(hk_row, text="Cycle Profile:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.hotkey_cycle_entry = ctk.CTkEntry(hk_row, width=105, height=26, corner_radius=4, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY, font=ctk.CTkFont(family="Consolas", size=11))
+        self.hotkey_cycle_entry.insert(0, self.settings.hotkey_cycle_profile)
+        self.hotkey_cycle_entry.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(hk_row, text="Game Mode:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.hotkey_game_entry = ctk.CTkEntry(hk_row, width=105, height=26, corner_radius=4, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_PRIMARY, font=ctk.CTkFont(family="Consolas", size=11))
+        self.hotkey_game_entry.insert(0, self.settings.hotkey_toggle_gamemode)
+        self.hotkey_game_entry.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(hk_row, text="SAVE", width=56, height=26, corner_radius=4, fg_color=CYAN, hover_color=CYAN_HOVER, text_color="#FFFFFF", font=ctk.CTkFont(size=11, weight="bold"), command=self._save_hotkeys).pack(side="left")
+
+        bk_row = ctk.CTkFrame(right, fg_color="transparent")
+        bk_row.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="ew")
         ctk.CTkButton(
-            btn_row, text="REFRESH HARDWARE", width=150, height=32, corner_radius=6, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=CYAN, border_width=1, text_color=CYAN, font=ctk.CTkFont(size=11, weight="bold"), command=self.refresh_status_async
-        ).pack(side="left", padx=(0, 10))
+            bk_row, text="EXPORT JSON", width=116, height=28, corner_radius=4, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=CYAN, border_width=1, text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self._export_backup_ui
+        ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
-            btn_row, text="MINIMIZE TO TRAY", width=150, height=32, corner_radius=6, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=BORDER, border_width=1, text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self.hide_to_tray
+            bk_row, text="IMPORT JSON", width=116, height=28, corner_radius=4, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=BORDER, border_width=1, text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=11, weight="bold"), command=self._import_backup_ui
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            bk_row, text="TO TRAY", width=80, height=28, corner_radius=4, fg_color=BG_INPUT, hover_color=HOVER_ROW, border_color=BORDER, border_width=1, text_color=TEXT_MUTED, font=ctk.CTkFont(size=11, weight="bold"), command=self.hide_to_tray
         ).pack(side="left")
+
+        about_row = ctk.CTkFrame(right, fg_color=BG_INPUT, border_color=BORDER, border_width=1, corner_radius=4)
+        about_row.grid(row=3, column=0, padx=14, pady=(2, 10), sticky="ew")
+        ctk.CTkLabel(
+            about_row,
+            text=f"GK-995W Studio {APP_VERSION}  •  Verified IF2 Protocol (55 01/05/06/02)",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=TEXT_MUTED,
+        ).pack(side="left", padx=10, pady=6)
+        ctk.CTkButton(
+            about_row, text="GitHub Releases", width=110, height=22, corner_radius=4, fg_color="transparent", hover_color=HOVER_ROW, text_color=CYAN, font=ctk.CTkFont(size=11, weight="bold"), command=lambda: webbrowser.open(GITHUB_RELEASES_URL)
+        ).pack(side="right", padx=8, pady=4)
 
     # =========================================================================
     # Connection State & Hardware Sync
@@ -1127,7 +1411,8 @@ class GK995WStudioApp(ctk.CTk):
                 text="APPLY LIGHTING",
                 fg_color=CYAN,
                 text_color="#FFFFFF",
-                border_width=0,
+                border_color=APPLY_SHADOW_BG,
+                border_width=1,
             )
             self.refresh_btn.configure(state="normal")
             self.reactive_seg.configure(state="normal")
@@ -1138,9 +1423,9 @@ class GK995WStudioApp(ctk.CTk):
             self.apply_btn.configure(
                 state="disabled",
                 text="RGB WIRED-ONLY",
-                fg_color="#2A1217",
-                text_color_disabled="#D1D5DB",
-                border_color="#5C1D26",
+                fg_color=DISABLED_BTN_BG,
+                text_color_disabled=DISABLED_BTN_TEXT,
+                border_color=DISABLED_BTN_BORDER,
                 border_width=1,
             )
             self.refresh_btn.configure(state="disabled")
@@ -1156,9 +1441,9 @@ class GK995WStudioApp(ctk.CTk):
             self.apply_btn.configure(
                 state="disabled",
                 text="RGB WIRED-ONLY",
-                fg_color="#2A1217",
-                text_color_disabled="#D1D5DB",
-                border_color="#5C1D26",
+                fg_color=DISABLED_BTN_BG,
+                text_color_disabled=DISABLED_BTN_TEXT,
+                border_color=DISABLED_BTN_BORDER,
                 border_width=1,
             )
             self.refresh_btn.configure(state="disabled")
@@ -1245,7 +1530,31 @@ class GK995WStudioApp(ctk.CTk):
             auto_color=self.auto_color_var.get(),
         )
 
-    def _update_color_preview(self) -> None:
+    def _on_color_view_change(self, view_name: str) -> None:
+        if view_name == "Wheel & HSL":
+            self.color_studio_panel.set_rgb(self.r_val, self.g_val, self.b_val)
+            self.color_studio_panel.tkraise()
+        else:
+            self.rgb_sliders_frame.tkraise()
+        self.update_idletasks()
+
+    def _on_studio_color_change(self, r: int, g: int, b: int) -> None:
+        if self._syncing_ui:
+            return
+        was = self._syncing_ui
+        self._syncing_ui = True
+        try:
+            self.r_val, self.g_val, self.b_val = r, g, b
+            self.r_slider.set(r)
+            self.g_slider.set(g)
+            self.b_slider.set(b)
+            self.auto_color_var.set(False)
+            self._update_color_preview(sync_studio=False)
+        finally:
+            self._syncing_ui = was
+        self._maybe_live_apply()
+
+    def _update_color_preview(self, sync_studio: bool = True) -> None:
         hex_str = f"#{self.r_val:02X}{self.g_val:02X}{self.b_val:02X}"
         self.color_swatch.configure(fg_color=hex_str)
         self.color_info_label.configure(text=f"{hex_str}   {self.r_val},{self.g_val},{self.b_val}")
@@ -1256,6 +1565,8 @@ class GK995WStudioApp(ctk.CTk):
         self.b_label.configure(text=str(self.b_val))
         self.reactive_engine.base_rgb = (self.r_val, self.g_val, self.b_val)
         self._sync_canvas_lighting()
+        if sync_studio and hasattr(self, "color_studio_panel"):
+            self.color_studio_panel.set_rgb(self.r_val, self.g_val, self.b_val)
 
     def _update_speed_note(self) -> None:
         if self.mode_id in FIXED_SPEED_MODES:
@@ -1269,6 +1580,7 @@ class GK995WStudioApp(ctk.CTk):
         self.r_val = int(round(self.r_slider.get()))
         self.g_val = int(round(self.g_slider.get()))
         self.b_val = int(round(self.b_slider.get()))
+        self.auto_color_var.set(False)
         self._update_color_preview()
         self._maybe_live_apply()
 
@@ -1307,6 +1619,7 @@ class GK995WStudioApp(ctk.CTk):
         if self._syncing_ui:
             return
         self.mode_id = self._label_to_id.get(label, 0x06)
+        self.auto_color_var.set(False)
         self._update_speed_note()
         self._sync_canvas_lighting()
         self._maybe_live_apply()
@@ -1336,6 +1649,7 @@ class GK995WStudioApp(ctk.CTk):
             return
         if self._conn_info is not None and not self._conn_info.rgb_supported:
             return
+        self._last_ui_write_ts = time.monotonic()
         if self._debounce_job is not None:
             self.after_cancel(self._debounce_job)
         self._debounce_job = self.after(150, self.apply_lighting_async)
@@ -1531,6 +1845,7 @@ class GK995WStudioApp(ctk.CTk):
             text=f"Key remaps & macros {state_txt}.",
             text_color=AMBER_WARN if self.input_engine.paused else TEXT_PRIMARY,
         )
+        self.show_toast("KEY REMAPS", f"Remaps & macros {state_txt}", AMBER_WARN if self.input_engine.paused else SUCCESS_GREEN)
         self._refresh_tray_menu()
 
     def _reset_all_remaps(self) -> None:
@@ -1540,6 +1855,7 @@ class GK995WStudioApp(ctk.CTk):
         self._render_remap_list()
         self._refresh_keyboard_badges()
         self.status_label.configure(text="All key remaps cleared.", text_color=TEXT_PRIMARY)
+        self.show_toast("KEY REMAPS", "All key remaps reset", CYAN)
 
     def _on_layer_cfg_change(self, _v: str) -> None:
         self.layer_trigger_key = self.layer_trig_menu.get()
@@ -1604,7 +1920,7 @@ class GK995WStudioApp(ctk.CTk):
                 width=26,
                 height=22,
                 fg_color="transparent",
-                hover_color="#2A161D",
+                hover_color=DANGER_BG,
                 text_color=ERROR_RED,
                 command=lambda k=src, ln=layer_name: self._remove_remap(ln, k),
             ).pack(side="right", padx=6, pady=4)
@@ -1715,17 +2031,28 @@ class GK995WStudioApp(ctk.CTk):
             ).pack(anchor="w", padx=10, pady=2)
 
     def _on_reactive_mode_change(self, label: str) -> None:
+        self.cpu_readout_label.configure(text="")
         if label == "Audio / Music Sync":
             self.reactive_engine.start("audio")
             self.status_label.configure(text="Audio / Music Sync active.", text_color=VIOLET)
         elif label == "Screen / Ambient Sync":
             self.reactive_engine.start("ambient")
             self.status_label.configure(text="Screen / Ambient Color Sync active.", text_color=CYAN)
+        elif label == "CPU Temp Sync":
+            self.reactive_engine.start("cpu")
+            self.status_label.configure(text="CPU Temp Sync active (Green -> Amber -> ROG Red).", text_color=SUCCESS_GREEN)
         else:
             self.reactive_engine.stop()
             self.audio_meter.set(0.0)
             self.keyboard_canvas.clear_reactive_color()
             self.status_label.configure(text="Reactive lighting stopped.", text_color=TEXT_MUTED)
+
+    def _on_cpu_reading_thread(self, label: str) -> None:
+        if not self._exiting:
+            try:
+                self.after(0, lambda: self.cpu_readout_label.configure(text=f"CPU: {label}"))
+            except RuntimeError:
+                pass
 
     def _on_reactive_sample_thread(self, r: int, g: int, b: int, level: float) -> None:
         if not self._exiting:
@@ -1747,6 +2074,249 @@ class GK995WStudioApp(ctk.CTk):
         self._refresh_tray_menu()
         state_str = "ON" if self.game_mode_var.get() else "OFF"
         self.status_label.configure(text=f"Game Mode {state_str}.", text_color=VIOLET)
+        self.show_toast("GAME MODE", f"Game Mode {state_str}", CYAN if self.game_mode_var.get() else TEXT_MUTED)
+
+    def show_toast(self, title: str, message: str, accent: str = CYAN) -> None:
+        """Show a sleek non-blocking corner OSD toast notification."""
+        if self._exiting:
+            return
+        try:
+            if self._toast_job is not None:
+                self.after_cancel(self._toast_job)
+                self._toast_job = None
+            if self._toast_win is not None and self._toast_win.winfo_exists():
+                self._toast_win.destroy()
+
+            toast = ctk.CTkToplevel(self)
+            toast.overrideredirect(True)
+            toast.attributes("-topmost", True)
+            toast.configure(fg_color=BG_CARD)
+
+            sw = self.winfo_screenwidth()
+            sh = self.winfo_screenheight()
+            tw, th = 290, 58
+            toast.geometry(f"{tw}x{th}+{sw - tw - 18}+{sh - th - 58}")
+
+            bar = ctk.CTkFrame(toast, width=4, fg_color=accent, corner_radius=0)
+            bar.pack(side="left", fill="y")
+            body = ctk.CTkFrame(toast, fg_color=BG_CARD, corner_radius=0)
+            body.pack(side="left", fill="both", expand=True, padx=10, pady=6)
+            ctk.CTkLabel(body, text=title, font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=accent, anchor="w").pack(fill="x")
+            ctk.CTkLabel(body, text=message, font=ctk.CTkFont(family="Consolas", size=11), text_color=TEXT_PRIMARY, anchor="w").pack(fill="x")
+
+            self._toast_win = toast
+            self._toast_job = self.after(2200, self._close_toast)
+        except Exception:
+            pass
+
+    def _close_toast(self) -> None:
+        self._toast_job = None
+        if self._toast_win is not None:
+            try:
+                self._toast_win.destroy()
+            except Exception:
+                pass
+            self._toast_win = None
+
+    def _launch_eyedropper(self) -> None:
+        """Capture screen and pick any pixel as a solid RGB color."""
+        try:
+            shot = ImageGrab.grab()
+        except Exception as exc:
+            self.status_label.configure(text=f"Eyedropper error: {exc}", text_color=ERROR_RED)
+            return
+
+        overlay = ctk.CTkToplevel(self)
+        overlay.overrideredirect(True)
+        overlay.attributes("-topmost", True)
+        w, h = shot.size
+        overlay.geometry(f"{w}x{h}+0+0")
+        overlay.configure(cursor="crosshair")
+
+        tk_img = ImageTk.PhotoImage(shot)
+        canvas = ctk.CTkCanvas(overlay, width=w, height=h, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        canvas.create_image(0, 0, anchor="nw", image=tk_img)
+        canvas._img_ref = tk_img  # keep reference
+
+        def _pick(event) -> None:
+            px = max(0, min(w - 1, int(event.x)))
+            py = max(0, min(h - 1, int(event.y)))
+            rgb = shot.getpixel((px, py))[:3]
+            overlay.destroy()
+            self._set_rgb_controls(*rgb)
+            self.auto_color_var.set(False)
+            self._sync_canvas_lighting()
+            self.apply_lighting_async()
+            self.show_toast("EYEDROPPER", f"Picked RGB{rgb}", f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}")
+
+        canvas.bind("<Button-1>", _pick)
+        overlay.bind("<Escape>", lambda _e: overlay.destroy())
+        overlay.focus_force()
+
+    def _register_global_hotkeys(self) -> None:
+        self.input_engine.set_global_hotkeys(
+            {
+                "cycle_profile": (
+                    self.settings.hotkey_cycle_profile,
+                    lambda: self.after(0, self._hotkey_cycle_profile),
+                ),
+                "toggle_gamemode": (
+                    self.settings.hotkey_toggle_gamemode,
+                    lambda: self.after(0, self._hotkey_toggle_gamemode),
+                ),
+            }
+        )
+
+    def _hotkey_cycle_profile(self) -> None:
+        if not self.profiles:
+            return
+        names = [p.name for p in self.profiles]
+        idx = (names.index(self.active_profile_name) + 1) % len(names) if self.active_profile_name in names else 0
+        prof = self.profiles[idx]
+        self.load_and_apply_profile(prof)
+        self.show_toast("PROFILE SWITCHED", prof.name, CYAN)
+
+    def _hotkey_toggle_gamemode(self) -> None:
+        self.game_mode_var.set(not self.game_mode_var.get())
+        self._on_game_mode_toggle()
+
+    def _save_hotkeys(self) -> None:
+        self.settings.hotkey_cycle_profile = self.hotkey_cycle_entry.get().strip() or "Ctrl+Alt+L"
+        self.settings.hotkey_toggle_gamemode = self.hotkey_game_entry.get().strip() or "Ctrl+Alt+G"
+        self._save_settings()
+        self._register_global_hotkeys()
+        self.show_toast("HOTKEYS SAVED", f"{self.settings.hotkey_cycle_profile} | {self.settings.hotkey_toggle_gamemode}", SUCCESS_GREEN)
+
+    def _on_autostart_toggle(self) -> None:
+        enabled = self.autostart_var.get()
+        ok, msg = set_autostart(enabled)
+        if not ok:
+            self.autostart_var.set(not enabled)
+            self.status_label.configure(text=msg, text_color=ERROR_RED)
+            return
+        self.settings.autostart_enabled = enabled
+        self._save_settings()
+        self.status_label.configure(text=msg, text_color=SUCCESS_GREEN if enabled else TEXT_MUTED)
+
+    def _on_default_profile_change(self, name: str) -> None:
+        self.settings.default_profile = name
+        self._save_settings()
+
+    def _export_backup_ui(self) -> None:
+        path_str = filedialog.asksaveasfilename(
+            title="Export GK-995W Studio Backup",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json")],
+            initialfile="gk995w_studio_backup.json",
+        )
+        if not path_str:
+            return
+        try:
+            export_backup(Path(path_str), self.profile_store, self.settings)
+            self.status_label.configure(text=f"Exported backup to {path_str}", text_color=SUCCESS_GREEN)
+            self.show_toast("BACKUP EXPORTED", Path(path_str).name, SUCCESS_GREEN)
+        except Exception as exc:
+            self.status_label.configure(text=f"Export failed: {exc}", text_color=ERROR_RED)
+
+    def _import_backup_ui(self) -> None:
+        path_str = filedialog.askopenfilename(
+            title="Import GK-995W Studio Backup",
+            filetypes=[("JSON files", "*.json")],
+        )
+        if not path_str:
+            return
+        try:
+            profs, settings = import_backup(Path(path_str), self.profile_store, self.settings_store)
+            self.profiles = profs
+            self.settings = settings
+            self.auto_sync_var.set(settings.auto_sync_hw)
+            self.invert_speed_var.set(settings.invert_speed)
+            self.idle_dim_var.set(settings.idle_dim_enabled)
+            self.idle_min_var.set(str(settings.idle_minutes))
+            self.idle_bright_var.set(settings.idle_brightness)
+            self.hotkey_cycle_entry.delete(0, "end")
+            self.hotkey_cycle_entry.insert(0, settings.hotkey_cycle_profile)
+            self.hotkey_game_entry.delete(0, "end")
+            self.hotkey_game_entry.insert(0, settings.hotkey_toggle_gamemode)
+            self.set_theme(settings.theme, save=False)
+            self._register_global_hotkeys()
+            self._render_app_rules()
+            self._render_profile_buttons()
+            self._refresh_tray_menu()
+            self.status_label.configure(text=f"Imported backup ({len(profs)} profiles).", text_color=SUCCESS_GREEN)
+            self.show_toast("BACKUP IMPORTED", f"Loaded {len(profs)} profiles", SUCCESS_GREEN)
+        except Exception as exc:
+            self.status_label.configure(text=f"Import failed: {exc}", text_color=ERROR_RED)
+
+    def toggle_theme(self) -> None:
+        """Toggle instantly between Dark Mode and Light Mode."""
+        self.set_theme("light" if self.theme_mode == "dark" else "dark", save=True)
+
+    def _on_theme_switch_toggle(self) -> None:
+        self.set_theme("light" if self.light_mode_var.get() else "dark", save=True)
+
+    def _sync_theme_backgrounds(self, mode: str) -> None:
+        """Batch-sync internal Tkinter canvases for zero-flash Light/Dark transitions."""
+        idx = 0 if mode == "light" else 1
+        app_bg = BG_APP[idx]
+        card_bg = BG_CARD[idx]
+        input_bg = BG_INPUT[idx]
+        try:
+            self.configure(fg_color=BG_APP)
+        except Exception:
+            pass
+        for frame in (self.content_area, *self._tabs.values()):
+            try:
+                frame.configure(fg_color=BG_APP)
+                if hasattr(frame, "_canvas"):
+                    frame._canvas.configure(bg=app_bg)
+            except Exception:
+                pass
+        for frame_name in ("color_mode_host", "rgb_sliders_frame"):
+            fr = getattr(self, frame_name, None)
+            if fr is not None:
+                try:
+                    fr.configure(fg_color=BG_CARD)
+                    if hasattr(fr, "_canvas"):
+                        fr._canvas.configure(bg=card_bg)
+                except Exception:
+                    pass
+        for scroller_name, bg_hex in (
+            ("remap_scroll", card_bg),
+            ("macro_list_scroll", card_bg),
+            ("app_rules_scroll", card_bg),
+            ("profiles_list_frame", card_bg),
+            ("macro_steps_scroll", input_bg),
+        ):
+            scroller = getattr(self, scroller_name, None)
+            if scroller is not None and hasattr(scroller, "_parent_canvas"):
+                try:
+                    scroller._parent_canvas.configure(bg=bg_hex)
+                except Exception:
+                    pass
+        self.update_idletasks()
+
+    def set_theme(self, mode: str, save: bool = True) -> None:
+        """Apply Light or Dark theme across all widgets, DWM backdrop, and 68-key canvas."""
+        norm = "light" if str(mode).lower() == "light" else "dark"
+        self.theme_mode = norm
+        self.light_mode_var.set(norm == "light")
+        ctk.set_appearance_mode(norm)
+        self._apply_windows_glass_effect(norm)
+        self._sync_theme_backgrounds(norm)
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.configure(
+                text="☀ Light" if norm == "light" else "☾ Dark"
+            )
+        if hasattr(self, "keyboard_canvas"):
+            self.keyboard_canvas.set_theme(norm)
+        if hasattr(self, "color_studio_panel"):
+            self.color_studio_panel.set_theme(norm)
+        self.select_tab(self._active_tab, animate=False)
+        if save:
+            self.settings.theme = norm
+            self.settings_store.save(self.settings)
 
     def _save_settings(self) -> None:
         try:
@@ -1758,6 +2328,7 @@ class GK995WStudioApp(ctk.CTk):
         self.settings.idle_dim_enabled = self.idle_dim_var.get()
         self.settings.idle_minutes = idle_m
         self.settings.idle_brightness = int(self.idle_bright_var.get())
+        self.settings.theme = self.theme_mode
         self.settings_store.save(self.settings)
 
     def _add_app_rule(self) -> None:
@@ -1797,18 +2368,28 @@ class GK995WStudioApp(ctk.CTk):
         if self.settings.app_rules:
             exe, title = get_foreground_app()
             haystack = f"{exe} {title}".lower()
-            matched_prof: str | None = None
-            for rule in self.settings.app_rules:
-                m = rule.get("match", "").lower()
-                if m and m in haystack:
-                    matched_prof = rule.get("profile")
-                    break
-            if matched_prof and matched_prof != self._last_matched_app_profile:
-                self._last_matched_app_profile = matched_prof
-                for p in self.profiles:
-                    if p.name.lower() == matched_prof.lower():
-                        self.load_and_apply_profile(p)
+            if "gk-995w studio" not in haystack:
+                matched_prof: str | None = None
+                for rule in self.settings.app_rules:
+                    m = rule.get("match", "").lower()
+                    if m and m in haystack:
+                        matched_prof = rule.get("profile")
                         break
+                if matched_prof and matched_prof != self._last_matched_app_profile:
+                    self._last_matched_app_profile = matched_prof
+                    for p in self.profiles:
+                        if p.name.lower() == matched_prof.lower():
+                            self.load_and_apply_profile(p)
+                            self.show_toast("AUTO-PROFILE", f"{exe or 'App'} -> {p.name}", CYAN)
+                            break
+                elif matched_prof is None and self._last_matched_app_profile is not None:
+                    self._last_matched_app_profile = None
+                    fallback_name = self.settings.default_profile or (self.profiles[0].name if self.profiles else "")
+                    for p in self.profiles:
+                        if p.name.lower() == fallback_name.lower():
+                            self.load_and_apply_profile(p)
+                            self.show_toast("DESKTOP RESTORE", f"Restored {p.name}", SUCCESS_GREEN)
+                            break
 
         if (
             self.idle_dim_var.get()
@@ -1855,6 +2436,11 @@ class GK995WStudioApp(ctk.CTk):
         self.app_prof_menu.configure(values=names)
         if self.app_prof_menu.get() not in names:
             self.app_prof_menu.set(names[0])
+        self.default_prof_menu.configure(values=names)
+        if self.settings.default_profile in names:
+            self.default_prof_menu.set(self.settings.default_profile)
+        elif self.default_prof_menu.get() not in names:
+            self.default_prof_menu.set(names[0])
         self.quick_profile_menu.configure(values=names)
         if self.active_profile_name in names:
             self.quick_profile_menu.set(self.active_profile_name)
@@ -1873,8 +2459,9 @@ class GK995WStudioApp(ctk.CTk):
                 corner_radius=4,
                 font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
                 fg_color=HOVER_ROW if is_active else BG_INPUT,
-                hover_color="#232736",
-                border_color=CYAN if is_active else hex_col,
+                hover_color=PROFILE_HOVER,
+                text_color=TEXT_PRIMARY,
+                border_color=CYAN if is_active else (("#CBD5E1", "#FFFFFF") if hex_col == "#FFFFFF" else hex_col),
                 border_width=2 if is_active else 1,
                 command=lambda p=prof: self.load_and_apply_profile(p),
             ).pack(fill="x", padx=4, pady=3)
@@ -2037,7 +2624,14 @@ class GK995WStudioApp(ctk.CTk):
 
     def quit_app(self) -> None:
         self._exiting = True
-        for job in (self._debounce_job, self._poll_job, self._extras_job, self._batt_job):
+        for job in (
+            self._debounce_job,
+            self._poll_job,
+            self._extras_job,
+            self._batt_job,
+            self._tab_anim_job,
+            self._nav_anim_job,
+        ):
             if job is not None:
                 try:
                     self.after_cancel(job)
@@ -2047,6 +2641,7 @@ class GK995WStudioApp(ctk.CTk):
             self.batt_bar.stop()
         except Exception:
             pass
+        self._close_toast()
         self.reactive_engine.stop()
         self.input_engine.stop()
         if self.tray_icon is not None:

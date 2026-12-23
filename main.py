@@ -23,7 +23,13 @@ def main() -> None:
 
     sys.excepthook = _handle_exception
 
-    app = GK995WStudioApp(auto_refresh=True, enable_tray=True, enable_hooks=True)
+    start_minimized = "--minimized" in sys.argv
+    app = GK995WStudioApp(
+        auto_refresh=True,
+        enable_tray=True,
+        enable_hooks=True,
+        start_minimized=start_minimized,
+    )
     app.mainloop()
 
 

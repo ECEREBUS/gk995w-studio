@@ -1,44 +1,39 @@
-# GK-995W Studio
+# GK-995W Studio (`v1.0.0`)
 
-Custom Windows desktop suite for the **Xtrike Me GK-995W** 68-key wireless/wired mechanical keyboard, styled in a dark ASUS ROG Armoury Crate theme.
+Flagship Windows desktop suite for the **Xtrike Me GK-995W** 68-key mechanical keyboard, styled in a matte-dark **ASUS ROG Armoury Crate** theme with an interactive top-down 68-key visual keyboard.
 
-## Features & Connection Modes
+## Feature Matrix by Connection Mode
 
-| Connection Mode | Hardware ID | Supported Features |
-|---|---|---|
-| **Wired USB-C** | `0x5566:0x000A` (Interface 2, `0xFF00`, 64B) | Full hardware RGB (`55 01 -> 55 05 -> 55 06 -> 55 02`), bidirectional Fn-key brightness/speed sync, Reactive Audio/Ambient Sync, Idle Sleep Dimmer, Key Remap, Fn Layers, Macros, Game Mode, Per-App Profiles, System Tray |
-| **2.4GHz Dongle** | `0xA8A6:0x3353` (`GK-995W-RF`) | Key Remap, Fn Layers, Macros, Game Mode, Per-App Auto-Profiles, Suite Profiles, System Tray *(hardware RGB is wired-only; dongle does not implement `55 05`/`55 06`)* |
-| **Bluetooth** | Windows Bluetooth HID | Key Remap, Fn Layers, Macros, Game Mode, Per-App Auto-Profiles, Suite Profiles, System Tray, and read-only Windows Bluetooth Battery `%` (when paired/active) |
+| Feature | Wired USB-C (`0x5566:0x000A` IF2) | 2.4GHz Dongle (`0xA8A6:0x3353`) | Bluetooth (Windows HID) |
+|---|:---:|:---:|:---:|
+| **Hardware RGB (`55 01/05/06/02`)** | Full | Wired-only | Wired-only |
+| **Fn-Key Brightness/Speed Sync** | Bidirectional (1.5s) | — | — |
+| **Screen Eyedropper** | Yes (Solid RGB) | Preview only | Preview only |
+| **Reactive RGB (Audio / Ambient / CPU Temp)** | Yes | — | — |
+| **Idle Sleep Dimmer** | Yes | — | — |
+| **Battery Indicator** | `CHARGING` | `N/A (2.4G)` | Native Windows BT `%` |
+| **Key Remap & Fn Custom Layers** | Yes | Yes | Yes |
+| **Macro Studio (Record / Hold / Toggle)** | Yes | Yes | Yes |
+| **Game Mode (Win / Alt+Tab / Alt+Esc)** | Yes | Yes | Yes |
+| **Per-App Auto-Profiles + Auto Restore** | Yes | Yes | Yes |
+| **Global Hotkeys & OSD Toast** | Yes | Yes | Yes |
+| **Export / Import JSON Backup** | Yes | Yes | Yes |
+| **Auto-Start with Windows (OFF by default)** | Yes | Yes | Yes |
+| **System Tray (`pystray`)** | Yes | Yes | Yes |
 
-> **Hardware Safety Guarantee:** GK-995W Studio uses **only** the verified 64-byte RGB lighting/status commands on Interface 2 (`55 01`, `55 05`, `55 06`, `55 02`). It contains **no** firmware-flash, bootloader, DFU, ISP, IAP, factory-reset, or `send_feature_report` commands.
-
----
-
-## Option A: Quick Install (Standalone `.exe` — Recommended)
-
-No Python installation is required to run the packaged app.
-
-1. Double-click **`GK-995W Studio`** on your Desktop, or run:
-   ```text
-   d:\experimentkey\gk995w_studio\dist\GK-995W Studio.exe
-   ```
-2. If Windows Defender SmartScreen appears on first launch (because the `.exe` is unsigned), click **More info** → **Run anyway**.
-3. The app starts with no console window and minimizes to the Windows System Tray when you close the window or click **To Tray**.
+> **Hardware Safety Guarantee:** GK-995W Studio uses **only** the verified 64-byte RGB commands on Wired Interface 2 (`55 01`, `55 05`, `55 06`, `55 02`). It contains **no** firmware-flash, bootloader, DFU, ISP, IAP, factory-reset, or `send_feature_report` commands.
 
 ---
 
-## Option B: Error-Free Install from Source (Python on Windows)
+## Option A: Windows Installer (Recommended)
 
-Follow these steps if you want to run or modify the Python source code directly:
+Run `release\GK-995W-Studio-Setup-1.0.0.exe` to install **GK-995W Studio**, Start Menu shortcuts, optional Desktop shortcut, and clean uninstaller.
 
-### 1. Install Python 3.10+ (Windows 64-bit)
-- Download Python from [python.org](https://www.python.org/downloads/windows/).
-- During installation, make sure to check:
-  - **Add python.exe to PATH**
-  - **tcl/tk and IDLE** (included by default in the standard installer, required by CustomTkinter)
+## Option B: Standalone Portable `.exe`
 
-### 2. Create a Virtual Environment & Install Dependencies
-Open **PowerShell** inside `d:\experimentkey\gk995w_studio` and run:
+Run `dist\GK-995W Studio.exe` directly with no Python installation required. If Windows SmartScreen appears, click **More info** → **Run anyway**.
+
+## Option C: Install & Run from Source (Python 3.10+)
 
 ```powershell
 cd d:\experimentkey\gk995w_studio
@@ -46,32 +41,22 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-```
-
-> **Note:** If PowerShell blocks `Activate.ps1` with an execution policy error, run:
-> ```powershell
-> Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-> .\.venv\Scripts\Activate.ps1
-> ```
-
-### 3. Launch from Source
-```powershell
 python main.py
 ```
 
----
+If PowerShell blocks `Activate.ps1`, run:
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
 
-## Option C: Rebuilding the Standalone `.exe`
+## Rebuilding `.exe` & Installer
 
-1. **Close any running instance** of `GK-995W Studio.exe` (including from the Windows System Tray, or via PowerShell) so PyInstaller can overwrite the `.exe` without a `PermissionError`:
+1. Close any running `GK-995W Studio.exe` (including from the System Tray):
    ```powershell
    Stop-Process -Name "GK-995W Studio" -Force -ErrorAction SilentlyContinue
    ```
-2. *(Optional)* Regenerate the ROG-themed icon:
-   ```powershell
-   python generate_icon.py
-   ```
-3. Build the single-file windowed executable using `python -m PyInstaller` (using `python -m` avoids `Scripts` PATH errors):
+2. Build standalone `.exe`:
    ```powershell
    python -m PyInstaller --noconfirm --clean --onefile --windowed `
      --name "GK-995W Studio" `
@@ -85,34 +70,10 @@ python main.py
      --hidden-import comtypes.stream `
      main.py
    ```
-4. The built executable will be created at:
-   ```text
-   d:\experimentkey\gk995w_studio\dist\GK-995W Studio.exe
+3. Compile Inno Setup installer:
+   ```powershell
+   & "C:\Program Files\Inno Setup 7\ISCC.exe" "installer.iss"
    ```
 
----
-
-## Data, Profiles & Logs Location
-
-All user data is stored locally in:
-```text
-%APPDATA%\GK995WStudio\
-├── profiles.json   # Saved lighting, remap, macro, and Game Mode profiles
-├── settings.json   # Auto-sync, invert speed, idle dimmer, and per-app rules
-└── app.log         # Startup, connection mode, and error diagnostics
-```
-
----
-
-## Troubleshooting Common Errors
-
-- **`PermissionError: [WinError 5] Access is denied` when building:**
-  `GK-995W Studio.exe` is still running in the System Tray. Right-click its tray icon → **Exit** (or run `Stop-Process -Name "GK-995W Studio" -Force`) before rebuilding.
-- **`'pyinstaller' is not recognized`:**
-  Always invoke it via `python -m PyInstaller ...` instead of bare `pyinstaller`.
-- **`ModuleNotFoundError: No module named 'hid'` or `'customtkinter'`:**
-  Ensure you activated `.venv` (or installed into the same `python` you use to run `main.py`) and ran `python -m pip install -r requirements.txt`.
-- **`RGB WIRED-ONLY` shown on 2.4GHz Dongle or Bluetooth:**
-  This is expected behavior. The `GK-995W-RF` (`0xA8A6:0x3353`) dongle does not respond to the wired `55 01 / 55 05 / 55 06` RGB protocol. Plug in the USB-C cable for hardware RGB control and Reactive Sync; Key Remaps, Macros, Game Mode, and Profiles work in all three modes.
-- **Key remaps stuck / want to revert immediately:**
-  Toggle **Pause Remaps** in the bottom-left sidebar or System Tray, or click **Reset Remaps** to clear all bindings.
+## Local Data Location
+All settings, profiles, and logs are stored in `%APPDATA%\GK995WStudio\` (`profiles.json`, `settings.json`, `app.log`).

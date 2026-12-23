@@ -275,6 +275,7 @@ class InputEngine:
         self._layer_toggled: bool = False
 
         self.macros: list[dict[str, Any]] = []
+        self.global_hotkeys: dict[str, tuple[str, Callable[[], None]]] = {}
         self._macro_stop_events: dict[str, threading.Event] = {}
         self._held_macro_triggers: set[str] = set()
 
@@ -335,6 +336,12 @@ class InputEngine:
             self.layer_trigger_mode = layer_trigger_mode
             self.macros = list(macros)
             self.game_mode = game_mode
+
+    def set_global_hotkeys(
+        self, hotkeys: dict[str, tuple[str, Callable[[], None]]]
+    ) -> None:
+        with self._lock:
+            self.global_hotkeys = dict(hotkeys)
 
     def start_recording(self, on_step: Callable[[dict[str, Any]], None]) -> None:
         with self._lock:
@@ -462,6 +469,16 @@ class InputEngine:
 
         if self.paused:
             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+
+        # Global Hotkeys (always active unless paused)
+        if not is_up and self.global_hotkeys:
+            for _hk_id, (combo, cb) in list(self.global_hotkeys.items()):
+                if not combo:
+                    continue
+                mods, main_vk = parse_combo(combo)
+                if main_vk == vk and self._modifiers_match(mods):
+                    threading.Thread(target=cb, daemon=True).start()
+                    return 1
 
         # Game Mode: block LWin, RWin, Alt+Tab, Alt+Esc
         if self.game_mode:
